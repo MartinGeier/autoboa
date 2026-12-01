@@ -54,7 +54,8 @@ int SCLPIN = 22;
 double lat,  lon;                         // working coordinates
 double smoothedLat = 0.0;
 double smoothedLon = 0.0;
-#define GPS_ALPHA 0.05               // Smoothing factor between 0 and 1; higher is less smooth but more responsive
+#define GPS_ALPHA 0.25               // Smoothing factor between 0 and 1; higher is less smooth but more responsive
+                                     // 0.05 at 1 Hz lagged ~20 s behind the real position, causing overshoot
 double targetLat = 0.0;
 double targetLon = 0.0;
 double targetBearing = 0.0;        // current bearing to target
@@ -67,8 +68,10 @@ int hdop = 0;
 // compass
 double heading = 0.0;                 // current heading of bouy
 double smoothedHeading = 0.0;         // smoothed heading
-#define HEADING_ALPHA 0.2             // smoothing factor for heading, smoothing factor between 0 and 1; higher is less smooth but more responsive
+#define HEADING_ALPHA 0.5             // smoothing factor for heading, smoothing factor between 0 and 1; higher is less smooth but more responsive
+                                      // 0.2 lagged ~0.5 s, i.e. ~20 deg behind while rotating at 40 deg/s
 #define COMPASS_READ_INTERVAL_MS 100  // Interval between compass readings in milliseconds
+bool newHeadingAvailable = false;     // set by readCompass(), consumed by the PID so it runs once per compass sample
 
 
 // Battery
@@ -79,25 +82,41 @@ double smoothedHeading = 0.0;         // smoothed heading
 
 
 // station keeping
-#define HOLDING_RADIUS 2.0         // Radius in meters for station-keeping
-#define DEAD_ZONE_RADIUS 1.0       // Radius in meters to stop oscillation near target
+// The NEO-6M wanders 2-5 m, so the radii must be larger than the GPS noise or the buoy hunts constantly.
+#define DEAD_ZONE_RADIUS 3.0       // Meters - stop the motors once inside this radius
+#define RESUME_RADIUS 5.0          // Meters - after stopping, only restart once drifted beyond this radius (hysteresis)
+#define HOLDING_RADIUS 6.0         // Meters - inside this radius slow down ("Fine Positioning")
+bool holdingPosition = true;       // true while stopped inside the dead zone (buoy starts at its target)
 
 
 // PID Navigation
 #define HEADING_KP 2.0             // Proportional gain for heading correction
-#define HEADING_KI 0.1             // Integral gain for heading correction
-#define HEADING_KD 0.5             // Derivative gain for heading correction
-#define HEADING_TOLERANCE 10.0     // Degrees - acceptable heading error before moving forward
+#define HEADING_KI 0.1             // Integral gain for heading correction (only active while driving forward)
+#define HEADING_KD 0.5             // Derivative gain, applied to the measured turn rate (deg/s)
+#define HEADING_INTEGRAL_LIMIT 100.0 // Anti-windup limit for the integral (deg*s); max contribution = KI * limit
+#define ROTATE_ENTER_ERROR 45.0    // Degrees - start rotating in place when the heading error exceeds this
+#define ROTATE_EXIT_ERROR 15.0     // Degrees - stop rotating in place and drive forward below this (hysteresis)
 #define MAX_MOTOR_SPEED 50         // Maximum motor speed (0-100)
 #define MIN_MOTOR_SPEED 20         // Minimum motor speed to overcome friction
 #define ROTATION_SPEED 30          // Speed for pure rotation
+#define ENABLE_FORWARD_DRIVE true  // false = stop the motors once aligned (for testing rotation only)
+
+// Steering direction. Positive steering means "turn right (clockwise)".
+// headingError = targetBearing - heading is positive when the target is clockwise (to the right) of the bow,
+// so in theory this should be +1. The code before the PID rework turned LEFT for a positive error, which
+// corresponds to -1; that behaviour is kept because rotation was tested with it.
+// To check: watch HeadingError on MQTT. While it is positive the buoy must turn clockwise.
+// If the buoy instead settles pointing away from the target (error near +/-180), flip this sign.
+#define STEERING_SIGN -1
 
 double headingError = 0.0;
 double headingErrorIntegral = 0.0;
-double headingErrorPrevious = 0.0;
+double previousPidHeading = 0.0;   // heading at the previous PID update, for the derivative
 unsigned long lastNavigationUpdate = 0;
 double navigationDeltaTime = 0.0;
+bool rotatingInPlace = true;       // rotate/forward mode, switched with hysteresis
 unsigned long lastHeadingErrorPublish = 0;
+unsigned long lastPidOutputPublish = 0;
 
 
 // RGB LED pins
@@ -136,6 +155,8 @@ void publishNavigationState(const String& state);
 void publishNavigationMode(const String& mode);
 void publishStopState(const String& state);
 void publishHeadingErrorIfDue(double value);
+void publishPidOutputIfDue(double value);
+void resetHeadingPid();
 
 
 void setup()
@@ -212,7 +233,7 @@ void loop()
 void setLed() {
   if(targetLat == 0) {
     setLedRed();    // set led to red indicating buoy does not have a target position
-  } else if(targetDistance <= DEAD_ZONE_RADIUS) {
+  } else if(holdingPosition) {
     setLedGreen();  // set led to green indicating buoy is at target position
   } else {
     setLedBlue();   // set led to blue indicating buoy is applying thrust to reach target position
@@ -236,7 +257,7 @@ void getGPSPosition(double& lat, double& lon) {
       satelliteCount = gps.satellites.value();
       hdop = gps.hdop.value();
       smoothCoordinates(lat, lon);
-      aquireTargetPosition();
+      aquireTargetPosition(lat, lon);
       targetBearing = calculateBearing(smoothedLat, smoothedLon, targetLat, targetLon);
       targetDistance = calculateDistance(smoothedLat, smoothedLon, targetLat, targetLon);
       writeGpsInfo();
@@ -296,10 +317,19 @@ void writeGpsInfo() {
   Serial.println();
 }
 
-void aquireTargetPosition() {
+// The target is the plain average of the raw fixes after the discard period.
+// (It used to be the smoothed position, which with a more responsive GPS_ALPHA would be noisier.)
+void aquireTargetPosition(double newLat, double newLon) {
+  static double sumLat = 0.0;
+  static double sumLon = 0.0;
+  static int sampleCount = 0;
+
   if (pointCounter > INITIAL_DISCARD_POINT_COUNT && pointCounter <= TARGET_POINT_COUNT) {
-    targetLat = smoothedLat;
-    targetLon = smoothedLon;
+    sumLat += newLat;
+    sumLon += newLon;
+    sampleCount++;
+    targetLat = sumLat / sampleCount;
+    targetLon = sumLon / sampleCount;
   }
   
   if (pointCounter <= TARGET_POINT_COUNT){
@@ -428,6 +458,7 @@ void readCompass() {
   }
 
   smoothedHeading = fmod((toDegrees(atan2(smoothedY, smoothedX)) + 360.0), 360.0);
+  newHeadingAvailable = true;
 
   publishTopic("RawHeading", heading);
   publishTopic("SmoothedHeading", smoothedHeading);
@@ -577,6 +608,14 @@ void publishHeadingErrorIfDue(double value) {
   if (lastHeadingErrorPublish == 0 || now - lastHeadingErrorPublish >= 1000) {
     publishTopic("HeadingError", value);
     lastHeadingErrorPublish = now;
+  }
+}
+
+void publishPidOutputIfDue(double value) {
+  unsigned long now = millis();
+  if (lastPidOutputPublish == 0 || now - lastPidOutputPublish >= 1000) {
+    publishTopic("PIDOutput", value);
+    lastPidOutputPublish = now;
   }
 }
 
@@ -735,10 +774,18 @@ void setLedOff() {
   setRGBLed(false, false, false);
 }
 
+// Clears all PID state; called whenever the buoy is not actively navigating
+void resetHeadingPid() {
+  headingErrorIntegral = 0.0;
+  lastNavigationUpdate = 0;   // next PID update re-initialises timing and derivative (no huge dt after a pause)
+  rotatingInPlace = true;     // re-evaluate the mode from scratch (switches to forward at once if already aligned)
+}
+
 // Navigation PID Controller
 void navigateToTarget() {
   if (stopFlag) {
     stopMotors();
+    resetHeadingPid();
     publishNavigationState("Stopped");
     return;
   }
@@ -746,22 +793,21 @@ void navigateToTarget() {
   // Don't navigate if we don't have a target yet
   if (targetLat == 0.0 || pointCounter <= TARGET_POINT_COUNT) {
     stopMotors();
+    resetHeadingPid();
     return;
   }
 
-  // Calculate time delta for PID
-  unsigned long currentTime = millis();
-  if (lastNavigationUpdate == 0) {
-    lastNavigationUpdate = currentTime;
-    return;
+  // Station keeping with hysteresis: stop inside DEAD_ZONE_RADIUS,
+  // only restart once the buoy has drifted beyond RESUME_RADIUS
+  if (holdingPosition && targetDistance > RESUME_RADIUS) {
+    holdingPosition = false;
+  } else if (!holdingPosition && targetDistance <= DEAD_ZONE_RADIUS) {
+    holdingPosition = true;
   }
-  navigationDeltaTime = (currentTime - lastNavigationUpdate) / 1000.0; // Convert to seconds
-  lastNavigationUpdate = currentTime;
 
-  // Check if we're in the dead zone - stop motors
-  if (targetDistance <= DEAD_ZONE_RADIUS) {
+  if (holdingPosition) {
     stopMotors();
-    headingErrorIntegral = 0.0; // Reset integral when stopped
+    resetHeadingPid();
     publishNavigationState("In Dead Zone");
     return;
   }
@@ -772,50 +818,87 @@ void navigateToTarget() {
   } else {
     publishNavigationState("Fine Positioning");
   }
+
+  // Run the PID once per compass sample. Between samples the heading doesn't change, so updating
+  // every loop made the derivative zero most of the time and 5-10x too large on each new sample.
+  if (!newHeadingAvailable) {
+    return;  // motors keep their last command until the next sample
+  }
+  newHeadingAvailable = false;
+
+  // Calculate time delta for PID
+  unsigned long currentTime = millis();
+  if (lastNavigationUpdate == 0) {
+    // First update after (re)starting: only initialise timing and derivative state
+    lastNavigationUpdate = currentTime;
+    previousPidHeading = smoothedHeading;
+    return;
+  }
+  navigationDeltaTime = (currentTime - lastNavigationUpdate) / 1000.0; // Convert to seconds
+  lastNavigationUpdate = currentTime;
+
   performPIDNavigation();
 }
 
 void performPIDNavigation() {
-  // Calculate heading error (shortest angle difference)
+  // Heading error: shortest angle from the current heading to the target bearing (-180..+180)
   headingError = normalizeAngle(targetBearing - smoothedHeading);
-  
-  // Update integral term with anti-windup
-  headingErrorIntegral += headingError * navigationDeltaTime;
-  headingErrorIntegral = constrain(headingErrorIntegral, -100, 100);
-  
-  // Calculate derivative term
-  double headingErrorDerivative = 0.0;
+
+  // Turn rate measured from the heading itself (deg/s). Using the measurement instead of the error
+  // avoids derivative kicks when the target bearing jumps on a new GPS fix, and normalizeAngle
+  // handles the 359 -> 0 wrap-around.
+  double headingRate = 0.0;
   if (navigationDeltaTime > 0) {
-    headingErrorDerivative = (headingError - headingErrorPrevious) / navigationDeltaTime;
+    headingRate = normalizeAngle(smoothedHeading - previousPidHeading) / navigationDeltaTime;
   }
-  headingErrorPrevious = headingError;
-  
-  // Calculate PID output
-  double pidOutput = (HEADING_KP * headingError) + 
-                     (HEADING_KI * headingErrorIntegral) + 
-                     (HEADING_KD * headingErrorDerivative);
-  
-  // Determine if we need to rotate in place or move forward with steering
-  if (abs(headingError) > HEADING_TOLERANCE) {
-    // Heading error is large - rotate in place
-    rotateInPlace(pidOutput);
-    publishNavigationMode("Rotating");
+  previousPidHeading = smoothedHeading;
+
+  // Rotate/forward mode with hysteresis, so the buoy doesn't flip between modes at a single threshold
+  double absError = fabs(headingError);
+  if (rotatingInPlace && absError < ROTATE_EXIT_ERROR) {
+    rotatingInPlace = false;
+  } else if (!rotatingInPlace && absError > ROTATE_ENTER_ERROR) {
+    rotatingInPlace = true;
+  }
+
+  // Integral only while driving forward, where it corrects for current/wind pushing the bow.
+  // While rotating in place it would wind up and cause overshoot once the turn is finished.
+  if (rotatingInPlace) {
+    headingErrorIntegral = 0.0;
   } else {
-    // Heading is good - move forward with steering correction
-    //moveForwardWithSteering(pidOutput);
-    publishNavigationMode("Moving Forward");
+    headingErrorIntegral += headingError * navigationDeltaTime;
+    headingErrorIntegral = constrain(headingErrorIntegral, -HEADING_INTEGRAL_LIMIT, HEADING_INTEGRAL_LIMIT);
   }
-  
-  // Publish debug info
+
+  // d(error)/dt = -d(heading)/dt while the bearing is constant, hence the minus sign on the D term
+  double pidOutput = (HEADING_KP * headingError) +
+                     (HEADING_KI * headingErrorIntegral) -
+                     (HEADING_KD * headingRate);
+
+  // Positive steering = turn right (clockwise); see STEERING_SIGN
+  double steering = STEERING_SIGN * pidOutput;
+
+  if (rotatingInPlace) {
+    rotateInPlace(steering);
+    publishNavigationMode("Rotating");
+  } else if (ENABLE_FORWARD_DRIVE) {
+    moveForwardWithSteering(steering);
+    publishNavigationMode("Moving Forward");
+  } else {
+    stopMotors();
+    publishNavigationMode("Aligned (forward drive disabled)");
+  }
+
+  // Publish debug info (throttled to once per second)
   publishHeadingErrorIfDue(headingError);
-  publishTopic("PIDOutput", pidOutput);
+  publishPidOutputIfDue(pidOutput);
 }
 
-void rotateInPlace(double pidOutput) {
-  // Rotate in place - motors turn in opposite directions
-  int rotationSpeed = constrain(abs(pidOutput), MIN_MOTOR_SPEED, ROTATION_SPEED);
-  
-  if (pidOutput < 0) {
+// Rotate in place - motors turn in opposite directions. steering > 0 turns right (clockwise).
+void rotateInPlace(double steering) {
+  int rotationSpeed = constrain(fabs(steering), MIN_MOTOR_SPEED, ROTATION_SPEED);
+
+  if (steering > 0) {
     // Turn right: left motor forward, right motor backward
     setLeftMotorSpeed(rotationSpeed);
     setRightMotorSpeed(-rotationSpeed);
@@ -826,20 +909,22 @@ void rotateInPlace(double pidOutput) {
   }
 }
 
-void moveForwardWithSteering(double pidOutput) {
+// Drive forward with differential steering. steering > 0 turns right (left motor faster).
+void moveForwardWithSteering(double steering) {
   // Calculate base speed based on distance (slow down as we approach target)
   int baseSpeed = MAX_MOTOR_SPEED;
   if (targetDistance < HOLDING_RADIUS) {
     // Slow down when close to target
-    baseSpeed = map(targetDistance * 100, DEAD_ZONE_RADIUS * 100, HOLDING_RADIUS * 100, 
+    baseSpeed = map(targetDistance * 100, DEAD_ZONE_RADIUS * 100, HOLDING_RADIUS * 100,
                     MIN_MOTOR_SPEED, MAX_MOTOR_SPEED);
+    baseSpeed = constrain(baseSpeed, MIN_MOTOR_SPEED, MAX_MOTOR_SPEED);
   }
-  
+
   // Apply steering correction from PID
-  int steeringCorrection = constrain(pidOutput, -baseSpeed/2, baseSpeed/2);
-  
-  int leftSpeed = constrain(baseSpeed - steeringCorrection, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
-  int rightSpeed = constrain(baseSpeed + steeringCorrection, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
+  int steeringCorrection = constrain(steering, -baseSpeed/2, baseSpeed/2);
+
+  int leftSpeed = constrain(baseSpeed + steeringCorrection, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
+  int rightSpeed = constrain(baseSpeed - steeringCorrection, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
   
   // Ensure minimum speed to overcome friction
   if (abs(leftSpeed) > 0 && abs(leftSpeed) < MIN_MOTOR_SPEED) {
