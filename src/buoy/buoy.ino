@@ -2,7 +2,6 @@
 #include <SD.h>
 #include <Ticker.h>
 #include <math.h>
-#include <SoftwareSerial.h>
 #include <TinyGPS++.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
@@ -34,11 +33,20 @@ String baseTopicPath = "autoboa/";
 PubSubClient mqttClient(wifiClient);
 
 
-// GPS
-int GPS_TX = 35;
-int GPS_RX = 34;
-SoftwareSerial SerialGPS(GPS_RX, GPS_TX);
+// GPS (pin names from the ESP32's point of view)
+int GPS_TX = 32;   // ESP32 -> NEO-6M RX (J4 pin 4). Was GPIO35, which is input-only and could never transmit.
+int GPS_RX = 34;   // NEO-6M TX -> ESP32 (J4 pin 3)
+HardwareSerial& SerialGPS = Serial2;  // hardware UART: reliable at 38400 baud even while WiFi is busy
 TinyGPSPlus gps;
+TinyGPSCustom gpsFixQuality(gps, "GPGGA", 6);  // 1 = plain GPS fix, 2 = differential (EGNOS/SBAS) fix
+
+// GPS receiver setup, sent as u-blox UBX commands at every boot
+// (the NEO-6M loses its settings without backup power, so the firmware re-applies them each time)
+#define GPS_DEFAULT_BAUD 9600      // NEO-6M factory default
+#define GPS_FAST_BAUD 38400
+#define GPS_FAST_RATE_HZ 5         // position updates per second once configured
+int gpsRateHz = 1;                 // actual update rate (stays 1 Hz if the setup fails)
+String gpsConfigStatus = "not configured";
 
 
 // magnetometer
@@ -48,14 +56,19 @@ int SCLPIN = 22;
 
 
 // Navigation
-#define INITIAL_DISCARD_POINT_COUNT 60    // GPS points to discard after startup to avoid initial incorrect readings
-#define TARGET_POINT_COUNT 120            // GPS points to use to get a stable target
+// Startup timing in seconds. (The old point counts of 60/120 counted each fix twice, once per GGA
+// and once per RMC sentence, so they really meant about 30 s + 30 s.)
+#define INITIAL_DISCARD_SECONDS 30        // discard fixes after startup to avoid initial incorrect readings
+#define TARGET_AVERAGING_SECONDS 30       // then average fixes this long to get a stable target
+int initialDiscardPointCount = INITIAL_DISCARD_SECONDS;                     // in fixes; scaled by applyGpsRate()
+int targetPointCount = INITIAL_DISCARD_SECONDS + TARGET_AVERAGING_SECONDS;  // in fixes; scaled by applyGpsRate()
 #define RADIUS_OF_EARTH 6371000           // Earth's radius in meters
 double lat,  lon;                         // working coordinates
 double smoothedLat = 0.0;
 double smoothedLon = 0.0;
-#define GPS_ALPHA 0.25               // Smoothing factor between 0 and 1; higher is less smooth but more responsive
+#define GPS_ALPHA_1HZ 0.25           // Smoothing factor per second between 0 and 1; higher is less smooth but more responsive
                                      // 0.05 at 1 Hz lagged ~20 s behind the real position, causing overshoot
+double gpsAlpha = GPS_ALPHA_1HZ;     // per-fix factor giving the same smoothing per second at any rate; see applyGpsRate()
 double targetLat = 0.0;
 double targetLon = 0.0;
 double targetBearing = 0.0;        // current bearing to target
@@ -173,7 +186,7 @@ void setup()
   mqttClient.setCallback(mqttCallback);
 
   Serial.println("Starting setup...");
-  SerialGPS.begin(9600);
+  configureGps();
 
   ArduinoOTA.begin();
 
@@ -251,6 +264,15 @@ void getGPSPosition(double& lat, double& lon) {
     gps.encode(output);
 
     if (gps.location.isUpdated()) {
+      // Each fix arrives twice (GGA and RMC sentences both carry the position): only handle it once
+      static uint32_t lastFixTime = 0xFFFFFFFF;
+      uint32_t fixTime = gps.time.value();
+      if (fixTime == lastFixTime) {
+        gps.location.lat();  // reading clears the updated flag
+        continue;
+      }
+      lastFixTime = fixTime;
+
       // ✅ Got a valid GPS fix
       lat = gps.location.lat();
       lon = gps.location.lng();
@@ -274,6 +296,17 @@ void getGPSPosition(double& lat, double& lon) {
 }
 
 void writeGpsInfo() {
+  // At 5 Hz, printing and publishing every fix would saturate the 9600 baud serial monitor and flood MQTT
+  static unsigned long lastGpsInfoWrite = 0;
+  if (lastGpsInfoWrite != 0 && millis() - lastGpsInfoWrite < 1000) {
+    return;
+  }
+  lastGpsInfoWrite = millis();
+
+  if (gpsFixQuality.isValid()) {
+    publishTopic("FixQuality", String(gpsFixQuality.value()));  // 1 = plain GPS, 2 = EGNOS-corrected
+  }
+
   Serial.print("lat: "); 
   Serial.print(lat, 8);
   Serial.print(" | ");
@@ -318,13 +351,13 @@ void writeGpsInfo() {
 }
 
 // The target is the plain average of the raw fixes after the discard period.
-// (It used to be the smoothed position, which with a more responsive GPS_ALPHA would be noisier.)
+// (It used to be the smoothed position, which with more responsive GPS smoothing would be noisier.)
 void aquireTargetPosition(double newLat, double newLon) {
   static double sumLat = 0.0;
   static double sumLon = 0.0;
   static int sampleCount = 0;
 
-  if (pointCounter > INITIAL_DISCARD_POINT_COUNT && pointCounter <= TARGET_POINT_COUNT) {
+  if (pointCounter > initialDiscardPointCount && pointCounter <= targetPointCount) {
     sumLat += newLat;
     sumLon += newLon;
     sampleCount++;
@@ -332,27 +365,27 @@ void aquireTargetPosition(double newLat, double newLon) {
     targetLon = sumLon / sampleCount;
   }
   
-  if (pointCounter <= TARGET_POINT_COUNT){
+  if (pointCounter <= targetPointCount){
     pointCounter++;
   }
 }
 
 // Exponential Smoothing of gps coordinates
 void smoothCoordinates(double newLat, double newLon) {
-  if(pointCounter < INITIAL_DISCARD_POINT_COUNT) {
+  if(pointCounter < initialDiscardPointCount) {
     // avoid smooting until we have a stable position
     smoothedLat = newLat;
     smoothedLon = newLon;
   }
   else {
-    smoothedLat = GPS_ALPHA * newLat + (1 - GPS_ALPHA) * smoothedLat;
-    smoothedLon = GPS_ALPHA * newLon + (1 - GPS_ALPHA) * smoothedLon;
+    smoothedLat = gpsAlpha * newLat + (1 - gpsAlpha) * smoothedLat;
+    smoothedLon = gpsAlpha * newLon + (1 - gpsAlpha) * smoothedLon;
   }
 }
 
 // Calculates the bearing from (lat, lon) to (targetLat, targetLon) assuming a flat Earth
 double calculateBearing(double lat, double lon, double targetLat, double targetLon) {
-  if(pointCounter <= TARGET_POINT_COUNT) {
+  if(pointCounter <= targetPointCount) {
     return -1;
   }
 
@@ -375,7 +408,7 @@ double toDegrees(double radians) {
 
 // Calculates the distance between two points
 double calculateDistance(double lat1, double lon1, double lat2, double lon2) {
-  if(pointCounter <= TARGET_POINT_COUNT) {
+  if(pointCounter <= targetPointCount) {
     return 0;
   }
 
@@ -483,6 +516,141 @@ void readBatteryVoltage() {
   Serial.println(vIn, 2);
 }
 
+// ---------------- GPS receiver setup (u-blox UBX protocol, NEO-6M) ----------------
+
+// Scales the fix-count based settings so startup timing and smoothing per second stay the same at any rate
+void applyGpsRate(int hz) {
+  gpsRateHz = hz;
+  initialDiscardPointCount = INITIAL_DISCARD_SECONDS * hz;
+  targetPointCount = (INITIAL_DISCARD_SECONDS + TARGET_AVERAGING_SECONDS) * hz;
+  gpsAlpha = 1.0 - pow(1.0 - GPS_ALPHA_1HZ, 1.0 / hz);
+}
+
+// Sends one UBX frame: sync chars, class, id, little-endian length, payload, Fletcher checksum
+void sendUbx(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len) {
+  uint8_t header[6] = {0xB5, 0x62, cls, id, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8)};
+  uint8_t ckA = 0, ckB = 0;
+  for (int i = 2; i < 6; i++) { ckA += header[i]; ckB += ckA; }
+  for (uint16_t i = 0; i < len; i++) { ckA += payload[i]; ckB += ckA; }
+  SerialGPS.write(header, sizeof(header));
+  if (len > 0) SerialGPS.write(payload, len);
+  SerialGPS.write(ckA);
+  SerialGPS.write(ckB);
+}
+
+// Waits for UBX-ACK-ACK for the given command; returns false on UBX-ACK-NAK or timeout
+bool waitForUbxAck(uint8_t cls, uint8_t id, unsigned long timeoutMs) {
+  uint8_t ack[10] = {0xB5, 0x62, 0x05, 0x01, 0x02, 0x00, cls, id, 0, 0};
+  for (int i = 2; i < 8; i++) { ack[8] += ack[i]; ack[9] += ack[8]; }
+
+  int pos = 0;
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    if (!SerialGPS.available()) {
+      delay(1);
+      continue;
+    }
+    uint8_t b = SerialGPS.read();
+    if (b == ack[pos]) {
+      if (++pos == sizeof(ack)) return true;
+    } else if (pos == 3 && b == 0x00) {
+      return false;  // ACK-NAK: the module rejected the command
+    } else {
+      pos = (b == ack[0]) ? 1 : 0;
+    }
+  }
+  return false;
+}
+
+bool sendUbxWithAck(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len) {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    while (SerialGPS.available()) SerialGPS.read();  // drop pending NMEA so only the reply is seen
+    sendUbx(cls, id, payload, len);
+    if (waitForUbxAck(cls, id, 500)) return true;
+  }
+  return false;
+}
+
+// True if valid NMEA sentences arrive at the current baud rate (works without a fix)
+bool gpsSentencesArrive(unsigned long timeoutMs) {
+  uint32_t before = gps.passedChecksum();
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    while (SerialGPS.available()) gps.encode(SerialGPS.read());
+    if (gps.passedChecksum() > before + 1) return true;
+    delay(5);
+  }
+  return false;
+}
+
+// Configures the NEO-6M: 38400 baud, only GGA + RMC sentences, 5 Hz, EGNOS/SBAS on.
+// Falls back to the factory defaults (9600 baud, 1 Hz) if the module doesn't respond to commands.
+void configureGps() {
+  SerialGPS.setRxBufferSize(1024);
+  SerialGPS.begin(GPS_DEFAULT_BAUD, SERIAL_8N1, GPS_RX, GPS_TX);
+
+  // 1. Switch the module to GPS_FAST_BAUD. Sent at the factory 9600 baud; if the module still runs at
+  //    38400 from an earlier boot, it just ignores these bytes. No ACK check: the module switches
+  //    immediately, so its reply can arrive at either speed.
+  const uint8_t cfgPrt[20] = {
+    0x01, 0x00,                                   // port 1 (UART1), reserved
+    0x00, 0x00,                                   // txReady off
+    0xD0, 0x08, 0x00, 0x00,                       // 8 data bits, no parity, 1 stop bit
+    (uint8_t)(GPS_FAST_BAUD & 0xFF), (uint8_t)((GPS_FAST_BAUD >> 8) & 0xFF),
+    (uint8_t)((GPS_FAST_BAUD >> 16) & 0xFF), (uint8_t)((GPS_FAST_BAUD >> 24) & 0xFF),
+    0x07, 0x00,                                   // input: UBX + NMEA + RTCM
+    0x03, 0x00,                                   // output: UBX + NMEA
+    0x00, 0x00, 0x00, 0x00                        // reserved
+  };
+  sendUbx(0x06, 0x00, cfgPrt, sizeof(cfgPrt));   // UBX-CFG-PRT
+  SerialGPS.flush();
+  delay(100);
+  SerialGPS.updateBaudRate(GPS_FAST_BAUD);
+
+  if (!gpsSentencesArrive(2500)) {
+    // The module didn't switch: the ESP32 -> GPS line isn't working (e.g. a board without the GPIO32 fix)
+    SerialGPS.updateBaudRate(GPS_DEFAULT_BAUD);
+    applyGpsRate(1);
+    gpsConfigStatus = gpsSentencesArrive(2500)
+      ? "Setup failed: module ignores commands (check ESP32 GPIO32 -> GPS RX). Using 9600 baud, 1 Hz"
+      : "No GPS data at 9600 or 38400 baud";
+    Serial.println("GPS: " + gpsConfigStatus);
+    return;
+  }
+
+  String failed = "";
+
+  // 2. Only GGA (position, satellites, HDOP, fix quality) and RMC (position, speed, course) are used
+  bool messagesOk = true;
+  const uint8_t nmeaOff[] = {0x01, 0x02, 0x03, 0x05};  // GLL, GSA, GSV, VTG
+  for (uint8_t msgId : nmeaOff) {
+    const uint8_t cfgMsg[3] = {0xF0, msgId, 0};
+    messagesOk &= sendUbxWithAck(0x06, 0x01, cfgMsg, sizeof(cfgMsg));   // UBX-CFG-MSG
+  }
+  const uint8_t nmeaOn[] = {0x00, 0x04};               // GGA, RMC
+  for (uint8_t msgId : nmeaOn) {
+    const uint8_t cfgMsg[3] = {0xF0, msgId, 1};
+    messagesOk &= sendUbxWithAck(0x06, 0x01, cfgMsg, sizeof(cfgMsg));
+  }
+  if (!messagesOk) failed += " messages";
+
+  // 3. Navigation rate: one solution every 1000 / GPS_FAST_RATE_HZ ms, aligned to GPS time
+  const uint16_t measRateMs = 1000 / GPS_FAST_RATE_HZ;
+  const uint8_t cfgRate[6] = {(uint8_t)(measRateMs & 0xFF), (uint8_t)(measRateMs >> 8), 0x01, 0x00, 0x01, 0x00};
+  bool rateOk = sendUbxWithAck(0x06, 0x08, cfgRate, sizeof(cfgRate));  // UBX-CFG-RATE
+  if (!rateOk) failed += " rate";
+  applyGpsRate(rateOk ? GPS_FAST_RATE_HZ : 1);
+
+  // 4. SBAS (EGNOS in Europe): enabled, used for ranging and differential corrections,
+  //    up to 3 SBAS satellites, auto-scan for all SBAS satellites
+  const uint8_t cfgSbas[8] = {0x01, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00};
+  if (!sendUbxWithAck(0x06, 0x16, cfgSbas, sizeof(cfgSbas))) failed += " SBAS";  // UBX-CFG-SBAS
+
+  gpsConfigStatus = String("38400 baud, ") + gpsRateHz + " Hz, " +
+                    (failed.length() == 0 ? String("EGNOS on, GGA+RMC only") : "not acknowledged:" + failed);
+  Serial.println("GPS: " + gpsConfigStatus);
+}
+
 // Connect to Wi-Fi
 void setup_wifi() {
   delay(10);
@@ -509,6 +677,7 @@ void reconnect() {
     if (mqttClient.connect(clientId.c_str(), "", "", (baseTopicPath + "MqttState").c_str(), 0, true, "disconnected", false)) {
       Serial.println("connected");
       mqttClient.publish((baseTopicPath + "MqttState").c_str(), "connected", true);
+      mqttClient.publish((baseTopicPath + "GpsConfig").c_str(), gpsConfigStatus.c_str(), true);
       
       // Subscribe to command topics
       mqttClient.subscribe((baseTopicPath + "testmotors").c_str());
@@ -791,7 +960,7 @@ void navigateToTarget() {
   }
 
   // Don't navigate if we don't have a target yet
-  if (targetLat == 0.0 || pointCounter <= TARGET_POINT_COUNT) {
+  if (targetLat == 0.0 || pointCounter <= targetPointCount) {
     stopMotors();
     resetHeadingPid();
     return;
