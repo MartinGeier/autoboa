@@ -65,8 +65,8 @@ int SDAPIN = 21;
 int SCLPIN = 22;
 
 // GPS
-int GPS_TX = 35;
-int GPS_RX = 34;
+int GPS_TX = 32;   // ESP32 -> NEO-6M RX (J4 pin 4). Was GPIO35, which is input-only.
+int GPS_RX = 34;   // NEO-6M TX -> ESP32 (J4 pin 3)
 SoftwareSerial ss(GPS_RX, GPS_TX);
 TinyGPSPlus gps;
 
