@@ -1,12 +1,18 @@
 #include <Wire.h>
 #include <LSM303.h>
 #include <WiFi.h>
+#include <WiFiMulti.h>
 #include <PubSubClient.h>
 #include <ArduinoOTA.h>
 
-// Wi-Fi
-#define WIFI_SSID "Pixel_5"
+// Wi-Fi: same networks as buoy.ino, so this sketch can be flashed over the air and replaced the same way
 #define WIFI_PASSWORD "50035003"
+const char* WIFI_SSIDS[] = {
+  "Martin's Pixel 10a",              // phone hotspot (straight apostrophe)
+  "Martin\xE2\x80\x99s Pixel 10a",   // same name with the curly apostrophe (U+2019)
+  "Pixel_5"                          // old hotspot name
+};
+WiFiMulti wifiMulti;
 WiFiClient wifiClient;
 
 
@@ -26,6 +32,8 @@ void setup() {
   Serial.begin(9600);
   setup_wifi();
   mqttClient.setServer(mqtt_server, mqtt_port);
+  // Distinct name, so it is obvious which sketch is running; flash buoy.ino back over the air when done
+  ArduinoOTA.setHostname("autoboa-compass");
   ArduinoOTA.begin();
 
   Wire.begin(); 
@@ -33,7 +41,9 @@ void setup() {
   compass.enableDefault();
 }
 
-void loop() {  
+void loop() {
+  maintainWifi();
+
   // mqtt
   if (!mqttClient.connected()) {
     reconnect();
@@ -64,16 +74,28 @@ void loop() {
 void setup_wifi() {
   delay(10);
   Serial.println("Connecting to Wi-Fi...");
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.mode(WIFI_STA);
+  for (const char* ssid : WIFI_SSIDS) {
+    wifiMulti.addAP(ssid, WIFI_PASSWORD);
+  }
 
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(1000);
+  while (wifiMulti.run(5000) != WL_CONNECTED) {
     Serial.print(".");
   }
 
-  Serial.println("\nWi-Fi connected");
+  Serial.println("\nWi-Fi connected to " + WiFi.SSID());
   Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
+}
+
+// Re-joins any known network after a drop, checked every 5 s
+void maintainWifi() {
+  static unsigned long lastAttempt = 0;
+  if (WiFi.status() == WL_CONNECTED || millis() - lastAttempt < 5000) {
+    return;
+  }
+  lastAttempt = millis();
+  wifiMulti.run(3000);
 }
 
 void publishTopic(String topicName, String message) {
@@ -82,20 +104,28 @@ void publishTopic(String topicName, String message) {
   }
 }
 
+// One MQTT connection attempt every 5 s instead of blocking, so OTA keeps working without the broker
+// (otherwise this sketch could only be replaced over USB)
 void reconnect() {
-  while (!mqttClient.connected()) {
-    Serial.print("Attempting MQTT connection...");
-    String clientId = "ESP32Client-";
-    clientId += String(random(0xffff), HEX);
+  static unsigned long lastAttempt = 0;
+  if (lastAttempt != 0 && millis() - lastAttempt < 5000) {
+    return;
+  }
+  lastAttempt = millis();
 
-    if (mqttClient.connect(clientId.c_str(), "", "", (baseTopicPath + "MqttState").c_str(), 0, true, "disconnected", false)) {
-      Serial.println("connected");
-      mqttClient.publish((baseTopicPath + "MqttState").c_str(), "connected", true);
-    } else {
-      Serial.print("failed, rc=");
-      Serial.print(mqttClient.state());
-      Serial.println(" retrying in 5 seconds");
-      delay(5000);
-    }
+  Serial.print("Attempting MQTT connection...");
+  String clientId = "ESP32Client-";
+  clientId += String(random(0xffff), HEX);
+
+  if (mqttClient.connect(clientId.c_str(), "", "", (baseTopicPath + "MqttState").c_str(), 0, true, "disconnected", false)) {
+    Serial.println("connected");
+    mqttClient.publish((baseTopicPath + "MqttState").c_str(), "connected", true);
+    mqttClient.publish((baseTopicPath + "IpAddress").c_str(), WiFi.localIP().toString().c_str(), true);
+    mqttClient.publish((baseTopicPath + "WifiNetwork").c_str(), WiFi.SSID().c_str(), true);
+    mqttClient.publish((baseTopicPath + "Firmware").c_str(), "CompassCalibration, built " __DATE__ " " __TIME__, true);
+  } else {
+    Serial.print("failed, rc=");
+    Serial.print(mqttClient.state());
+    Serial.println(" retrying in 5 seconds");
   }
 }
