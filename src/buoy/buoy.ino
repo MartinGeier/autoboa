@@ -4,6 +4,7 @@
 #include <math.h>
 #include <TinyGPS++.h>
 #include <WiFi.h>
+#include <WiFiMulti.h>
 #include <PubSubClient.h>
 #include <ArduinoOTA.h>
 #include <Wire.h>
@@ -21,8 +22,14 @@
 #define SerialMon Serial
 
 // Wi-Fi
-#define WIFI_SSID "Pixel_5"
+// The buoy joins whichever of these networks is in range (all use the same password).
 #define WIFI_PASSWORD "50035003"
+const char* WIFI_SSIDS[] = {
+  "Martin's Pixel 10a",              // phone hotspot (straight apostrophe)
+  "Martin\xE2\x80\x99s Pixel 10a",   // same name with the curly apostrophe (U+2019) Android may use
+  "Pixel_5"                          // old hotspot name, fallback until the rename is confirmed
+};
+WiFiMulti wifiMulti;
 WiFiClient wifiClient;
 
 
@@ -188,7 +195,7 @@ void setup()
   Serial.println("Starting setup...");
   configureGps();
 
-  ArduinoOTA.begin();
+  setupOta();
 
   // compass setup
   Wire.begin();
@@ -218,6 +225,9 @@ void setup()
 
 void loop()
 {
+  // wifi
+  maintainWifi();
+
   // mqtt
   if (!mqttClient.connected()) {
     reconnect();
@@ -538,6 +548,52 @@ void sendUbx(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len) {
   SerialGPS.write(ckB);
 }
 
+// Reads one byte from the GPS, or returns -1 once the deadline (millis) has passed
+int readGpsByte(unsigned long deadline) {
+  while ((long)(deadline - millis()) > 0) {
+    if (SerialGPS.available()) return SerialGPS.read();
+    delay(1);
+  }
+  return -1;
+}
+
+// Asks the module for its version (UBX-MON-VER). A reply proves the ESP32 -> GPS line works and
+// that the module speaks u-blox UBX. Returns "" if there is no reply.
+String queryGpsVersion(unsigned long timeoutMs) {
+  while (SerialGPS.available()) SerialGPS.read();
+  sendUbx(0x0A, 0x04, nullptr, 0);
+
+  const uint8_t header[4] = {0xB5, 0x62, 0x0A, 0x04};
+  unsigned long deadline = millis() + timeoutMs;
+  int pos = 0;
+  while (pos < 4) {
+    int b = readGpsByte(deadline);
+    if (b < 0) return "";
+    if (b == header[pos]) pos++;
+    else pos = (b == header[0]) ? 1 : 0;
+  }
+
+  int lo = readGpsByte(deadline), hi = readGpsByte(deadline);
+  if (lo < 0 || hi < 0 || (lo | (hi << 8)) < 40) return "";
+  // Payload starts with swVersion (30 chars) and hwVersion (10 chars), both zero-terminated
+  char sw[31] = {0}, hw[11] = {0};
+  for (int i = 0; i < 40; i++) {
+    int b = readGpsByte(deadline);
+    if (b < 0) return "";
+    if (i < 30) sw[i] = (char)b; else hw[i - 30] = (char)b;
+  }
+  return String(sw) + " / HW " + String(hw);
+}
+
+// Changes the ESP32 side of the GPS UART (end + begin, rather than relying on updateBaudRate)
+void setGpsBaud(unsigned long baud) {
+  SerialGPS.flush();
+  SerialGPS.end();
+  SerialGPS.begin(baud, SERIAL_8N1, GPS_RX, GPS_TX);
+  delay(20);
+  while (SerialGPS.available()) SerialGPS.read();
+}
+
 // Waits for UBX-ACK-ACK for the given command; returns false on UBX-ACK-NAK or timeout
 bool waitForUbxAck(uint8_t cls, uint8_t id, unsigned long timeoutMs) {
   uint8_t ack[10] = {0xB5, 0x62, 0x05, 0x01, 0x02, 0x00, cls, id, 0, 0};
@@ -589,6 +645,17 @@ void configureGps() {
   SerialGPS.setRxBufferSize(1024);
   SerialGPS.begin(GPS_DEFAULT_BAUD, SERIAL_8N1, GPS_RX, GPS_TX);
 
+  // 0. Ask for the module's version: a reply proves the ESP32 -> GPS line works and the module speaks UBX.
+  //    Also try 38400, in case the module still runs at that speed from an earlier boot.
+  String gpsVersion = queryGpsVersion(1500);
+  if (gpsVersion.length() == 0) {
+    setGpsBaud(GPS_FAST_BAUD);
+    gpsVersion = queryGpsVersion(1500);
+    setGpsBaud(GPS_DEFAULT_BAUD);
+  }
+  String versionInfo = gpsVersion.length() > 0 ? "u-blox " + gpsVersion : String("no reply to UBX version request");
+  Serial.println("GPS: " + versionInfo);
+
   // 1. Switch the module to GPS_FAST_BAUD. Sent at the factory 9600 baud; if the module still runs at
   //    38400 from an earlier boot, it just ignores these bytes. No ACK check: the module switches
   //    immediately, so its reply can arrive at either speed.
@@ -605,15 +672,15 @@ void configureGps() {
   sendUbx(0x06, 0x00, cfgPrt, sizeof(cfgPrt));   // UBX-CFG-PRT
   SerialGPS.flush();
   delay(100);
-  SerialGPS.updateBaudRate(GPS_FAST_BAUD);
+  setGpsBaud(GPS_FAST_BAUD);
 
   if (!gpsSentencesArrive(2500)) {
     // The module didn't switch: the ESP32 -> GPS line isn't working (e.g. a board without the GPIO32 fix)
-    SerialGPS.updateBaudRate(GPS_DEFAULT_BAUD);
+    setGpsBaud(GPS_DEFAULT_BAUD);
     applyGpsRate(1);
-    gpsConfigStatus = gpsSentencesArrive(2500)
+    gpsConfigStatus = versionInfo + "; " + (gpsSentencesArrive(2500)
       ? "Setup failed: module ignores commands (check ESP32 GPIO32 -> GPS RX). Using 9600 baud, 1 Hz"
-      : "No GPS data at 9600 or 38400 baud";
+      : "No GPS data at 9600 or 38400 baud");
     Serial.println("GPS: " + gpsConfigStatus);
     return;
   }
@@ -646,7 +713,7 @@ void configureGps() {
   const uint8_t cfgSbas[8] = {0x01, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00};
   if (!sendUbxWithAck(0x06, 0x16, cfgSbas, sizeof(cfgSbas))) failed += " SBAS";  // UBX-CFG-SBAS
 
-  gpsConfigStatus = String("38400 baud, ") + gpsRateHz + " Hz, " +
+  gpsConfigStatus = versionInfo + "; 38400 baud, " + gpsRateHz + " Hz, " +
                     (failed.length() == 0 ? String("EGNOS on, GGA+RMC only") : "not acknowledged:" + failed);
   Serial.println("GPS: " + gpsConfigStatus);
 }
@@ -655,41 +722,93 @@ void configureGps() {
 void setup_wifi() {
   delay(10);
   Serial.println("Connecting to Wi-Fi...");
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.mode(WIFI_STA);
+  for (const char* ssid : WIFI_SSIDS) {
+    wifiMulti.addAP(ssid, WIFI_PASSWORD);
+  }
 
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(1000);
+  while (wifiMulti.run(5000) != WL_CONNECTED) {
     Serial.print(".");
   }
 
-  Serial.println("\nWi-Fi connected");
+  Serial.println("\nWi-Fi connected to " + WiFi.SSID());
   Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
 }
 
-// Reconnect to MQTT broker
-void reconnect() {
-  while (!mqttClient.connected()) {
-    Serial.print("Attempting MQTT connection...");
-    String clientId = "ESP32Client-";
-    clientId += String(random(0xffff), HEX);
+// Re-joins any known network after a drop (hotspot renamed, restarted or out of range).
+// The built-in auto-reconnect only retries the network it was on, so WiFiMulti scans again every 5 s.
+void maintainWifi() {
+  static unsigned long lastAttempt = 0;
+  if (WiFi.status() == WL_CONNECTED || millis() - lastAttempt < 5000) {
+    return;
+  }
+  lastAttempt = millis();
+  if (wifiMulti.run(3000) == WL_CONNECTED) {
+    Serial.println("Wi-Fi reconnected to " + WiFi.SSID() + ", IP " + WiFi.localIP().toString());
+  }
+}
 
-    if (mqttClient.connect(clientId.c_str(), "", "", (baseTopicPath + "MqttState").c_str(), 0, true, "disconnected", false)) {
-      Serial.println("connected");
-      mqttClient.publish((baseTopicPath + "MqttState").c_str(), "connected", true);
-      mqttClient.publish((baseTopicPath + "GpsConfig").c_str(), gpsConfigStatus.c_str(), true);
-      
-      // Subscribe to command topics
-      mqttClient.subscribe((baseTopicPath + "testmotors").c_str());
-      Serial.println("Subscribed to testmotors topic");
-  mqttClient.subscribe((baseTopicPath + "stop").c_str());
-  Serial.println("Subscribed to stop topic");
-    } else {
-      Serial.print("failed, rc=");
-      Serial.print(mqttClient.state());
-      Serial.println(" retrying in 5 seconds");
-      delay(5000);
-    }
+// Over-the-air firmware updates (espota / Arduino network upload, port 3232)
+void setupOta() {
+  ArduinoOTA.setHostname("autoboa");  // also announced via mDNS as autoboa.local
+
+  ArduinoOTA.onStart([]() {
+    // Keep the motors off for the whole update. After a successful update the ESP32 reboots
+    // (stop flag cleared); after a failed one the motors stay stopped until "clear" is sent to autoboa/stop.
+    stopFlag = true;
+    stopMotors();
+    publishStopState("Engaged");
+    publishTopic("Log", "OTA update started, motors stopped");
+    Serial.println("OTA update started, motors stopped");
+  });
+
+  ArduinoOTA.onEnd([]() {
+    publishTopic("Log", "OTA update finished, rebooting");
+    Serial.println("OTA update finished, rebooting");
+  });
+
+  ArduinoOTA.onError([](ota_error_t error) {
+    String msg = "OTA update failed (error " + String((int)error) + "), motors stay stopped until cleared";
+    publishTopic("Log", msg);
+    Serial.println(msg);
+  });
+
+  ArduinoOTA.begin();
+}
+
+// Reconnect to MQTT broker. Makes one attempt every 5 seconds instead of blocking, so OTA updates
+// and navigation keep running while the broker or the internet connection is unavailable.
+void reconnect() {
+  static unsigned long lastAttempt = 0;
+  if (lastAttempt != 0 && millis() - lastAttempt < 5000) {
+    return;
+  }
+  lastAttempt = millis();
+
+  Serial.print("Attempting MQTT connection...");
+  String clientId = "ESP32Client-";
+  clientId += String(random(0xffff), HEX);
+
+  if (mqttClient.connect(clientId.c_str(), "", "", (baseTopicPath + "MqttState").c_str(), 0, true, "disconnected", false)) {
+    Serial.println("connected");
+    mqttClient.publish((baseTopicPath + "MqttState").c_str(), "connected", true);
+    mqttClient.publish((baseTopicPath + "GpsConfig").c_str(), gpsConfigStatus.c_str(), true);
+    // IP address for OTA uploads (retained, so it can be looked up any time)
+    mqttClient.publish((baseTopicPath + "IpAddress").c_str(), WiFi.localIP().toString().c_str(), true);
+    mqttClient.publish((baseTopicPath + "WifiNetwork").c_str(), WiFi.SSID().c_str(), true);
+    // Build time of the running firmware, to confirm which version an OTA update installed
+    mqttClient.publish((baseTopicPath + "Firmware").c_str(), "built " __DATE__ " " __TIME__, true);
+
+    // Subscribe to command topics
+    mqttClient.subscribe((baseTopicPath + "testmotors").c_str());
+    Serial.println("Subscribed to testmotors topic");
+    mqttClient.subscribe((baseTopicPath + "stop").c_str());
+    Serial.println("Subscribed to stop topic");
+  } else {
+    Serial.print("failed, rc=");
+    Serial.print(mqttClient.state());
+    Serial.println(" retrying in 5 seconds");
   }
 }
 
