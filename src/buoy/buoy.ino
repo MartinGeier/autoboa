@@ -4,7 +4,6 @@
 #include <math.h>
 #include <TinyGPS++.h>
 #include <WiFi.h>
-#include <WiFiMulti.h>
 #include <PubSubClient.h>
 #include <ArduinoOTA.h>
 #include <Wire.h>
@@ -29,7 +28,11 @@ const char* WIFI_SSIDS[] = {
   "Martin\xE2\x80\x99s Pixel 10a",   // same name with the curly apostrophe (U+2019) Android may use
   "Pixel_5"                          // old hotspot name, fallback until the rename is confirmed
 };
-WiFiMulti wifiMulti;
+#define WIFI_BOOT_WAIT_MS 15000         // at power-up, wait at most this long for Wi-Fi, then carry on without it
+#define WIFI_RETRY_INTERVAL_MS 10000    // while disconnected, scan for a known network this often
+#define WIFI_CONNECT_TIMEOUT_MS 15000   // give up on a connection attempt after this long and scan again
+bool wifiWasConnected = false;
+bool otaStarted = false;                // OTA is started on the first Wi-Fi connection
 WiFiClient wifiClient;
 
 
@@ -169,6 +172,9 @@ String lastNavigationMode = "";
 String lastStopState = "";
 
 bool stopFlag = false;
+// Dry run: navigation runs and publishes everything (including the commanded motor speeds),
+// but the ESCs only ever get the neutral signal. Toggled via autoboa/dryrun ("on"/"off"), off at boot.
+bool dryRun = false;
 
 // Forward declarations for change-aware publishers
 void publishNavigationState(const String& state);
@@ -194,8 +200,7 @@ void setup()
 
   Serial.println("Starting setup...");
   configureGps();
-
-  setupOta();
+  // OTA is started by maintainWifi() as soon as Wi-Fi is connected (now, or later in the background)
 
   // compass setup
   Wire.begin();
@@ -234,6 +239,14 @@ void loop()
   }
   mqttClient.loop();
 
+  // Re-publish "connected" once a minute: after a restart the broker can publish the old session's
+  // "disconnected" will message after the new "connected", leaving a wrong retained MqttState
+  static unsigned long lastMqttStatePublish = 0;
+  if (mqttClient.connected() && millis() - lastMqttStatePublish >= 60000) {
+    mqttClient.publish((baseTopicPath + "MqttState").c_str(), "connected", true);
+    lastMqttStatePublish = millis();
+  }
+
   // get GPS coordinates
   getGPSPosition(lat, lon);
 
@@ -249,7 +262,9 @@ void loop()
   // navigate to target
   navigateToTarget();
 
-  ArduinoOTA.handle();
+  if (otaStarted) {
+    ArduinoOTA.handle();
+  }
   delay(10);
 }
 
@@ -718,39 +733,96 @@ void configureGps() {
   Serial.println("GPS: " + gpsConfigStatus);
 }
 
-// Connect to Wi-Fi
+// Connect to Wi-Fi at power-up. Waits at most WIFI_BOOT_WAIT_MS: the buoy must also start (GPS setup,
+// navigation) without Wi-Fi, e.g. when the phone hotspot is off. maintainWifi() keeps trying afterwards.
 void setup_wifi() {
-  delay(10);
   Serial.println("Connecting to Wi-Fi...");
   WiFi.mode(WIFI_STA);
-  for (const char* ssid : WIFI_SSIDS) {
-    wifiMulti.addAP(ssid, WIFI_PASSWORD);
-  }
 
-  while (wifiMulti.run(5000) != WL_CONNECTED) {
-    Serial.print(".");
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_BOOT_WAIT_MS) {
+    maintainWifi();
+    delay(50);
   }
-
-  Serial.println("\nWi-Fi connected to " + WiFi.SSID());
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());
+  maintainWifi();  // handles the "just connected" step (log, OTA start)
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("No Wi-Fi yet, continuing without it; retrying in the background");
+  }
 }
 
-// Re-joins any known network after a drop (hotspot renamed, restarted or out of range).
-// The built-in auto-reconnect only retries the network it was on, so WiFiMulti scans again every 5 s.
+// Non-blocking Wi-Fi handling, called every loop: scans in the background, joins the strongest known
+// network from WIFI_SSIDS, and starts over after a drop (hotspot renamed, restarted or out of range).
+// Never waits, so GPS and navigation keep running while there is no Wi-Fi.
 void maintainWifi() {
-  static unsigned long lastAttempt = 0;
-  if (WiFi.status() == WL_CONNECTED || millis() - lastAttempt < 5000) {
+  static unsigned long lastScanStart = 0;
+  static unsigned long connectStart = 0;
+  static bool scanning = false;
+  static bool connecting = false;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    connecting = false;
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      Serial.println("Wi-Fi connected to " + WiFi.SSID() + ", IP " + WiFi.localIP().toString());
+      if (!otaStarted) {
+        setupOta();
+      }
+    }
     return;
   }
-  lastAttempt = millis();
-  if (wifiMulti.run(3000) == WL_CONNECTED) {
-    Serial.println("Wi-Fi reconnected to " + WiFi.SSID() + ", IP " + WiFi.localIP().toString());
+  if (wifiWasConnected) {
+    wifiWasConnected = false;
+    Serial.println("Wi-Fi lost");
+  }
+
+  if (connecting) {
+    if (millis() - connectStart < WIFI_CONNECT_TIMEOUT_MS) {
+      return;  // connection attempt still in progress
+    }
+    connecting = false;  // this attempt failed: scan again
+    WiFi.disconnect();
+  }
+
+  if (scanning) {
+    int found = WiFi.scanComplete();
+    if (found == WIFI_SCAN_RUNNING) {
+      return;
+    }
+    scanning = false;
+
+    String bestSsid = "";
+    int bestRssi = -1000;
+    for (int i = 0; i < found; i++) {  // found < 0 (scan failed) skips the loop
+      String ssid = WiFi.SSID(i);
+      for (const char* known : WIFI_SSIDS) {
+        if (ssid == known && WiFi.RSSI(i) > bestRssi) {
+          bestSsid = ssid;
+          bestRssi = WiFi.RSSI(i);
+        }
+      }
+    }
+    WiFi.scanDelete();
+
+    if (bestSsid.length() > 0) {
+      Serial.println("Joining Wi-Fi " + bestSsid + " (" + String(bestRssi) + " dBm)");
+      WiFi.begin(bestSsid.c_str(), WIFI_PASSWORD);
+      connecting = true;
+      connectStart = millis();
+    }
+    return;
+  }
+
+  if (lastScanStart == 0 || millis() - lastScanStart >= WIFI_RETRY_INTERVAL_MS) {
+    lastScanStart = millis();
+    if (WiFi.scanNetworks(true) != WIFI_SCAN_FAILED) {  // async scan, result checked on later calls
+      scanning = true;
+    }
   }
 }
 
 // Over-the-air firmware updates (espota / Arduino network upload, port 3232)
 void setupOta() {
+  otaStarted = true;
   ArduinoOTA.setHostname("autoboa");  // also announced via mDNS as autoboa.local
 
   ArduinoOTA.onStart([]() {
@@ -781,6 +853,9 @@ void setupOta() {
 // and navigation keep running while the broker or the internet connection is unavailable.
 void reconnect() {
   static unsigned long lastAttempt = 0;
+  if (WiFi.status() != WL_CONNECTED) {
+    return;  // nothing to do until maintainWifi() has a connection
+  }
   if (lastAttempt != 0 && millis() - lastAttempt < 5000) {
     return;
   }
@@ -805,6 +880,8 @@ void reconnect() {
     Serial.println("Subscribed to testmotors topic");
     mqttClient.subscribe((baseTopicPath + "stop").c_str());
     Serial.println("Subscribed to stop topic");
+    mqttClient.subscribe((baseTopicPath + "dryrun").c_str());
+    publishDryRunState();
   } else {
     Serial.print("failed, rc=");
     Serial.print(mqttClient.state());
@@ -844,6 +921,22 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       publishStopState("Engaged");
       stopMotors();
     }
+    return;
+  }
+
+  if (topicStr == baseTopicPath + "dryrun") {
+    String normalized = message;
+    normalized.toLowerCase();
+    if (normalized == "on" || normalized == "1" || normalized == "true") {
+      dryRun = true;
+      leftMotor.writeMicroseconds(LEFT_MOTOR_NEUTRAL);
+      rightMotor.writeMicroseconds(RIGHT_MOTOR_NEUTRAL);
+      publishTopic("Log", "Dry run on: navigation runs, motors stay in neutral");
+    } else if (normalized == "off" || normalized == "0" || normalized == "false") {
+      dryRun = false;
+      publishTopic("Log", "Dry run off: motors follow navigation again");
+    }
+    publishDryRunState();
     return;
   }
 
@@ -896,6 +989,13 @@ void publishHeadingErrorIfDue(double value) {
   if (lastHeadingErrorPublish == 0 || now - lastHeadingErrorPublish >= 1000) {
     publishTopic("HeadingError", value);
     lastHeadingErrorPublish = now;
+  }
+}
+
+// Retained, so a dashboard or logger sees the current mode at any time
+void publishDryRunState() {
+  if (mqttClient.connected()) {
+    mqttClient.publish((baseTopicPath + "DryRunState").c_str(), dryRun ? "On" : "Off", true);
   }
 }
 
@@ -977,6 +1077,9 @@ void setLeftMotorSpeed(int speed) {
     pulseWidth = map(effectiveSpeed, -1, -100, LEFT_MOTOR_NEUTRAL - 1, 1000);
   }
   
+  if (dryRun) {
+    pulseWidth = LEFT_MOTOR_NEUTRAL;  // dry run: keep the motor still, but still publish the commanded speed
+  }
   leftMotor.writeMicroseconds(pulseWidth);
   
   // Publish motor speed for monitoring only if it changed
@@ -1012,6 +1115,9 @@ void setRightMotorSpeed(int speed) {
     pulseWidth = map(effectiveSpeed, -1, -100, RIGHT_MOTOR_NEUTRAL - 1, 1000);
   }
   
+  if (dryRun) {
+    pulseWidth = RIGHT_MOTOR_NEUTRAL;  // dry run: keep the motor still, but still publish the commanded speed
+  }
   rightMotor.writeMicroseconds(pulseWidth);
   
   // Publish motor speed for monitoring only if it changed
