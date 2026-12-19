@@ -94,6 +94,10 @@ double smoothedHeading = 0.0;         // smoothed heading
 #define HEADING_ALPHA 0.5             // smoothing factor for heading, smoothing factor between 0 and 1; higher is less smooth but more responsive
                                       // 0.2 lagged ~0.5 s, i.e. ~20 deg behind while rotating at 40 deg/s
 #define COMPASS_READ_INTERVAL_MS 100  // Interval between compass readings in milliseconds
+#define MAGNETIC_DECLINATION 3.5      // degrees east, magnetic -> true north (northern Italy, ~46.3 N 11.3 E)
+#define HEADING_OFFSET 0.0            // degrees added for the compass not pointing exactly at the bow:
+                                      // compare SmoothedHeading with known directions (N/E/S/W) and set the
+                                      // average difference (true - shown) here
 bool newHeadingAvailable = false;     // set by readCompass(), consumed by the PID so it runs once per compass sample
 
 
@@ -119,6 +123,7 @@ bool holdingPosition = true;       // true while stopped inside the dead zone (b
 #define HEADING_INTEGRAL_LIMIT 100.0 // Anti-windup limit for the integral (deg*s); max contribution = KI * limit
 #define ROTATE_ENTER_ERROR 45.0    // Degrees - start rotating in place when the heading error exceeds this
 #define ROTATE_EXIT_ERROR 15.0     // Degrees - stop rotating in place and drive forward below this (hysteresis)
+#define GPS_FIX_TIMEOUT_MS 3000    // stop the motors when the last GPS fix is older than this
 #define MAX_MOTOR_SPEED 50         // Maximum motor speed (0-100)
 #define MIN_MOTOR_SPEED 20         // Minimum motor speed to overcome friction
 #define ROTATION_SPEED 30          // Speed for pure rotation
@@ -176,6 +181,18 @@ bool stopFlag = false;
 // but the ESCs only ever get the neutral signal. Toggled via autoboa/dryrun ("on"/"off"), off at boot.
 bool dryRun = false;
 
+// autoboa/restart and autoboa/settarget are ignored for this long after (re)connecting to MQTT, so a
+// stale retained message on those topics can't reboot the buoy or move its target on every reconnect
+#define COMMAND_GRACE_MS 5000
+unsigned long mqttConnectedAt = 0;
+#define MAX_TARGET_JUMP_M 500.0    // settarget <lat>,<lon> refuses targets farther than this (typo guard)
+
+// Latest values kept for the JSON telemetry (autoboa/telemetry, once per second)
+double batteryVoltage = 0.0;
+double lastPidOutput = 0.0;
+unsigned long lastGpsFixMillis = 0;   // millis() of the last handled GPS fix, 0 = none yet
+#define TELEMETRY_INTERVAL_MS 1000
+
 // Forward declarations for change-aware publishers
 void publishNavigationState(const String& state);
 void publishNavigationMode(const String& mode);
@@ -197,6 +214,7 @@ void setup()
 
   mqttClient.setServer(mqtt_server, mqtt_port);
   mqttClient.setCallback(mqttCallback);
+  mqttClient.setBufferSize(1024);  // default 256 bytes is too small for the JSON telemetry
 
   Serial.println("Starting setup...");
   configureGps();
@@ -206,6 +224,13 @@ void setup()
   Wire.begin();
   compass.init();
   compass.enableDefault();
+  // enableDefault() measures the magnetic field only 7.5x/s (DLHC) or 6.25x/s (D), slower than the
+  // 10x/s readCompass() polls, so some readings would repeat and jolt the PID's turn rate.
+  if (compass.getDeviceType() == LSM303::device_DLHC) {
+    compass.writeMagReg(LSM303::CRA_REG_M, 0x14);  // DO = 101: 30 Hz
+  } else if (compass.getDeviceType() == LSM303::device_D) {
+    compass.writeReg(LSM303::CTRL5, 0x6C);         // M_ODR = 011: 25 Hz, high resolution
+  }
   /*
   Calibration values; the default values of +/-32767 for each axis
   lead to an assumed magnetometer bias of 0. Use the Calibrate example
@@ -262,6 +287,9 @@ void loop()
   // navigate to target
   navigateToTarget();
 
+  // one JSON message with all values from the same moment
+  publishTelemetry();
+
   if (otaStarted) {
     ArduinoOTA.handle();
   }
@@ -301,6 +329,7 @@ void getGPSPosition(double& lat, double& lon) {
       // ✅ Got a valid GPS fix
       lat = gps.location.lat();
       lon = gps.location.lng();
+      lastGpsFixMillis = millis();
       satelliteCount = gps.satellites.value();
       hdop = gps.hdop.value();
       smoothCoordinates(lat, lon);
@@ -377,22 +406,81 @@ void writeGpsInfo() {
 
 // The target is the plain average of the raw fixes after the discard period.
 // (It used to be the smoothed position, which with more responsive GPS smoothing would be noisier.)
-void aquireTargetPosition(double newLat, double newLon) {
-  static double sumLat = 0.0;
-  static double sumLon = 0.0;
-  static int sampleCount = 0;
+double targetSumLat = 0.0;
+double targetSumLon = 0.0;
+int targetSampleCount = 0;
 
+void aquireTargetPosition(double newLat, double newLon) {
   if (pointCounter > initialDiscardPointCount && pointCounter <= targetPointCount) {
-    sumLat += newLat;
-    sumLon += newLon;
-    sampleCount++;
-    targetLat = sumLat / sampleCount;
-    targetLon = sumLon / sampleCount;
+    targetSumLat += newLat;
+    targetSumLon += newLon;
+    targetSampleCount++;
+    targetLat = targetSumLat / targetSampleCount;
+    targetLon = targetSumLon / targetSampleCount;
   }
-  
-  if (pointCounter <= targetPointCount){
+
+  if (pointCounter <= targetPointCount) {
     pointCounter++;
+    if (pointCounter > targetPointCount) {
+      publishTopic("Log", "Target set: " + String(targetLat, 7) + ", " + String(targetLon, 7));
+    }
   }
+}
+
+// Starts a new target averaging at the current position (autoboa/settarget here). Skips the startup
+// discard period, since the GPS has already settled. Navigation pauses until the averaging is done.
+void restartTargetAcquisition() {
+  targetSumLat = 0.0;
+  targetSumLon = 0.0;
+  targetSampleCount = 0;
+  pointCounter = initialDiscardPointCount + 1;
+}
+
+// autoboa/settarget: "here" averages a new target at the current position for TARGET_AVERAGING_SECONDS;
+// "<lat>, <lon>" (decimal degrees) holds that position. An explicit target is only accepted once the
+// startup target exists and if it is within MAX_TARGET_JUMP_M of the buoy.
+void handleSetTarget(String message) {
+  message.trim();
+  String lower = message;
+  lower.toLowerCase();
+
+  if (lower == "here") {
+    if (lastGpsFixMillis == 0) {
+      publishTopic("Log", "settarget here ignored: no GPS fix yet");
+      return;
+    }
+    restartTargetAcquisition();
+    publishTopic("Log", "settarget here: averaging a new target for " + String(TARGET_AVERAGING_SECONDS) +
+                        " s, motors paused");
+    return;
+  }
+
+  int comma = message.indexOf(',');
+  double newLat = comma > 0 ? message.substring(0, comma).toDouble() : 0.0;
+  double newLon = comma > 0 ? message.substring(comma + 1).toDouble() : 0.0;
+  if (comma <= 0 || newLat < -90 || newLat > 90 || newLon < -180 || newLon > 180 || (newLat == 0 && newLon == 0)) {
+    publishTopic("Log", "settarget ignored: expected \"here\" or \"<lat>, <lon>\", got \"" + message + "\"");
+    return;
+  }
+  if (pointCounter <= targetPointCount) {
+    publishTopic("Log", "settarget ignored: wait until the startup target is set");
+    return;
+  }
+  double jump = calculateDistance(smoothedLat, smoothedLon, newLat, newLon);
+  if (jump > MAX_TARGET_JUMP_M) {
+    publishTopic("Log", "settarget ignored: target is " + String(jump, 0) + " m away (limit " +
+                        String(MAX_TARGET_JUMP_M, 0) + " m)");
+    return;
+  }
+
+  targetLat = newLat;
+  targetLon = newLon;
+  targetDistance = jump;
+  targetBearing = calculateBearing(smoothedLat, smoothedLon, targetLat, targetLon);
+  holdingPosition = targetDistance <= DEAD_ZONE_RADIUS;  // start moving now unless already there
+  publishTopic("TargetPosition", targetLat, targetLon);
+  publishTopic("Log", "New target set: " + String(targetLat, 7) + ", " + String(targetLon, 7) +
+                      " (" + String(jump, 1) + " m away)");
 }
 
 // Exponential Smoothing of gps coordinates
@@ -459,9 +547,7 @@ void readCompass() {
     return; // enforce compass polling interval
   }
 
-  Serial.println("Starting to read compass...");
   compass.read();
-  Serial.println("...compass read!");
 
   // Tilt compensation
   double roll = atan2(compass.a.y, compass.a.z);
@@ -492,9 +578,9 @@ void readCompass() {
   
   double headingRad = atan2(y_h, x_h);
 
-  // Convert to degrees and apply declination
+  // Convert to degrees, apply declination (magnetic -> true north) and the mounting offset
   heading = toDegrees(headingRad);
-  heading += 3.5; //magnetic declination for northern Italy
+  heading += MAGNETIC_DECLINATION + HEADING_OFFSET;
   if (heading < 0) heading += 360;
   if (heading >= 360) heading -= 360;
   
@@ -535,6 +621,7 @@ void readBatteryVoltage() {
   double vOut = adcValue * (3.3 / 4095.0);
   double vIn = vOut * (R1 + R2) / R2;
   vIn *= BATT_VOLTAGE_CORRECTION;
+  batteryVoltage = vIn;
 
   publishTopic("BatteryVoltage", vIn);
   Serial.print("Battery Voltage: ");
@@ -728,8 +815,15 @@ void configureGps() {
   const uint8_t cfgSbas[8] = {0x01, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00};
   if (!sendUbxWithAck(0x06, 0x16, cfgSbas, sizeof(cfgSbas))) failed += " SBAS";  // UBX-CFG-SBAS
 
+  // 5. Dynamic model "sea": the receiver assumes it stays at sea level with no vertical movement,
+  //    which steadies the horizontal position. Only the dynModel field is applied (mask bit 0).
+  uint8_t cfgNav5[36] = {0};
+  cfgNav5[0] = 0x01;  // mask: apply dynModel only
+  cfgNav5[2] = 5;     // dynModel 5 = sea
+  if (!sendUbxWithAck(0x06, 0x24, cfgNav5, sizeof(cfgNav5))) failed += " sea-model";  // UBX-CFG-NAV5
+
   gpsConfigStatus = versionInfo + "; 38400 baud, " + gpsRateHz + " Hz, " +
-                    (failed.length() == 0 ? String("EGNOS on, GGA+RMC only") : "not acknowledged:" + failed);
+                    (failed.length() == 0 ? String("EGNOS on, sea model, GGA+RMC only") : "not acknowledged:" + failed);
   Serial.println("GPS: " + gpsConfigStatus);
 }
 
@@ -881,6 +975,9 @@ void reconnect() {
     mqttClient.subscribe((baseTopicPath + "stop").c_str());
     Serial.println("Subscribed to stop topic");
     mqttClient.subscribe((baseTopicPath + "dryrun").c_str());
+    mqttClient.subscribe((baseTopicPath + "restart").c_str());
+    mqttClient.subscribe((baseTopicPath + "settarget").c_str());
+    mqttConnectedAt = millis();
     publishDryRunState();
   } else {
     Serial.print("failed, rc=");
@@ -921,6 +1018,26 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       publishStopState("Engaged");
       stopMotors();
     }
+    return;
+  }
+
+  if ((topicStr == baseTopicPath + "restart" || topicStr == baseTopicPath + "settarget") &&
+      millis() - mqttConnectedAt < COMMAND_GRACE_MS) {
+    publishTopic("Log", "Ignored " + topicStr + " received right after connecting (stale retained message?)");
+    return;
+  }
+
+  if (topicStr == baseTopicPath + "restart") {
+    publishTopic("Log", "Restarting on MQTT command");
+    stopMotors();
+    mqttClient.publish((baseTopicPath + "MqttState").c_str(), "restarting", true);
+    mqttClient.disconnect();  // clean disconnect: no late "disconnected" will message after the reboot
+    delay(300);
+    ESP.restart();
+  }
+
+  if (topicStr == baseTopicPath + "settarget") {
+    handleSetTarget(message);
     return;
   }
 
@@ -999,7 +1116,47 @@ void publishDryRunState() {
   }
 }
 
+// Publishes all current values as one JSON message on autoboa/telemetry, once per second.
+// Fields: up = seconds since boot, gpsTime = UTC hh:mm:ss.cc of the last fix, fixAge = ms since the
+// last fix (-1 = none yet), positions in degrees, dist in m, brg/hdg/rawHdg/hdgErr in degrees,
+// hdop as the real value (not x100), fixQ 0/1/2 (2 = EGNOS), left/right = commanded motor speeds (-100..100),
+// batt in volts. The separate topics are still published for existing dashboards.
+void publishTelemetry() {
+  static unsigned long lastTelemetry = 0;
+  if (!mqttClient.connected() || millis() - lastTelemetry < TELEMETRY_INTERVAL_MS) {
+    return;
+  }
+  lastTelemetry = millis();
+
+  char gpsTime[16] = "";
+  if (gps.time.isValid()) {
+    snprintf(gpsTime, sizeof(gpsTime), "%02d:%02d:%02d.%02d",
+             gps.time.hour(), gps.time.minute(), gps.time.second(), gps.time.centisecond());
+  }
+  long fixAge = lastGpsFixMillis == 0 ? -1 : (long)(millis() - lastGpsFixMillis);
+  int fixQ = gpsFixQuality.isValid() ? atoi(gpsFixQuality.value()) : 0;
+  int left = lastLeftMotorSpeed == 999 ? 0 : lastLeftMotorSpeed;
+  int right = lastRightMotorSpeed == 999 ? 0 : lastRightMotorSpeed;
+
+  char json[768];
+  snprintf(json, sizeof(json),
+    "{\"up\":%lu,\"gpsTime\":\"%s\",\"fixAge\":%ld,"
+    "\"lat\":%.8f,\"lon\":%.8f,\"sLat\":%.8f,\"sLon\":%.8f,\"tLat\":%.8f,\"tLon\":%.8f,"
+    "\"dist\":%.2f,\"brg\":%.1f,\"sats\":%d,\"hdop\":%.2f,\"fixQ\":%d,"
+    "\"hdg\":%.1f,\"rawHdg\":%.1f,\"hdgErr\":%.1f,\"pid\":%.1f,\"left\":%d,\"right\":%d,"
+    "\"state\":\"%s\",\"mode\":\"%s\",\"holding\":%s,\"stop\":%s,\"dry\":%s,\"batt\":%.2f}",
+    millis() / 1000, gpsTime, fixAge,
+    lat, lon, smoothedLat, smoothedLon, targetLat, targetLon,
+    targetDistance, targetBearing, satelliteCount, hdop / 100.0, fixQ,
+    smoothedHeading, heading, headingError, lastPidOutput, left, right,
+    lastNavigationState.c_str(), lastNavigationMode.c_str(),
+    holdingPosition ? "true" : "false", stopFlag ? "true" : "false", dryRun ? "true" : "false",
+    batteryVoltage);
+  mqttClient.publish((baseTopicPath + "telemetry").c_str(), json);
+}
+
 void publishPidOutputIfDue(double value) {
+  lastPidOutput = value;
   unsigned long now = millis();
   if (lastPidOutputPublish == 0 || now - lastPidOutputPublish >= 1000) {
     publishTopic("PIDOutput", value);
@@ -1188,6 +1345,16 @@ void navigateToTarget() {
   if (targetLat == 0.0 || pointCounter <= targetPointCount) {
     stopMotors();
     resetHeadingPid();
+    publishNavigationState("Acquiring Target");
+    return;
+  }
+
+  // Failsafe: without a recent GPS fix the bearing and distance to the target are frozen at their
+  // last values, so steering on them could drive the buoy anywhere. Stop until fixes come back.
+  if (lastGpsFixMillis == 0 || millis() - lastGpsFixMillis > GPS_FIX_TIMEOUT_MS) {
+    stopMotors();
+    resetHeadingPid();
+    publishNavigationState("No GPS Fix");
     return;
   }
 

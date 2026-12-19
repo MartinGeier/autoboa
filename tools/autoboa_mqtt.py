@@ -8,7 +8,8 @@ Standard library only (Python 3.8+). The buoy publishes under autoboa/ on broker
   python autoboa_mqtt.py pub TOPIC MESSAGE                send a command, e.g. pub autoboa/dryrun on
 
 Commands the buoy understands: autoboa/stop (any text stops, "clear" releases), autoboa/testmotors,
-autoboa/dryrun ("on"/"off").
+autoboa/dryrun ("on"/"off"), autoboa/restart, autoboa/settarget ("here" or "<lat>, <lon>").
+Never send restart/settarget as retained messages (the buoy ignores them right after connecting anyway).
 """
 import argparse
 import csv
@@ -61,6 +62,22 @@ class Mqtt:
         self._send(_packet(0x10, body))
         self.sock.settimeout(0.5)
         self.buf = b""
+        # Wait for CONNACK: anything sent before the broker accepted the connection can be lost
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise OSError("broker closed the connection")
+                self.buf += chunk
+            except socket.timeout:
+                continue
+            parsed = self._next_packet()
+            if parsed and parsed[0] >> 4 == 2:
+                if len(parsed[1]) > 1 and parsed[1][1] != 0:
+                    raise OSError(f"broker refused the connection (code {parsed[1][1]})")
+                return
+        raise OSError("no CONNACK from the broker")
 
     def _send(self, data):
         self.sock.sendall(data)
@@ -143,8 +160,7 @@ def cmd_peek(args):
 
 def cmd_pub(args):
     client = Mqtt()
-    client.connect()
-    time.sleep(0.5)  # let CONNACK arrive before publishing
+    client.connect()  # returns once the broker has accepted the connection
     client.publish(args.topic, args.message)
     time.sleep(0.5)
     client.disconnect()
