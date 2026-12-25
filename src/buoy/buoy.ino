@@ -70,6 +70,10 @@ int SCLPIN = 22;
 // and once per RMC sentence, so they really meant about 30 s + 30 s.)
 #define INITIAL_DISCARD_SECONDS 30        // discard fixes after startup to avoid initial incorrect readings
 #define TARGET_AVERAGING_SECONDS 30       // then average fixes this long to get a stable target
+// In between, wait for the GPS to settle: right after power-up a target was once set 5 m off (HDOP 1.7, no EGNOS)
+#define GPS_SETTLED_HDOP 1.5              // HDOP must be at or below this, with EGNOS corrections (fix quality 2)...
+#define GPS_SETTLED_SECONDS 15            // ...without interruption for this long
+#define GPS_SETTLE_TIMEOUT_S 180          // give up waiting this long after the discard period
 int initialDiscardPointCount = INITIAL_DISCARD_SECONDS;                     // in fixes; scaled by applyGpsRate()
 int targetPointCount = INITIAL_DISCARD_SECONDS + TARGET_AVERAGING_SECONDS;  // in fixes; scaled by applyGpsRate()
 #define RADIUS_OF_EARTH 6371000           // Earth's radius in meters
@@ -95,9 +99,14 @@ double smoothedHeading = 0.0;         // smoothed heading
                                       // 0.2 lagged ~0.5 s, i.e. ~20 deg behind while rotating at 40 deg/s
 #define COMPASS_READ_INTERVAL_MS 100  // Interval between compass readings in milliseconds
 #define MAGNETIC_DECLINATION 3.5      // degrees east, magnetic -> true north (northern Italy, ~46.3 N 11.3 E)
-#define HEADING_OFFSET 0.0            // degrees added for the compass not pointing exactly at the bow:
-                                      // compare SmoothedHeading with known directions (N/E/S/W) and set the
-                                      // average difference (true - shown) here
+#define HEADING_OFFSET 84.0           // degrees added because the sensor's X axis points to port, not to the bow:
+                                      // average of (true - shown) over N/E/S/W, measured 2026-12-25
+// Accelerometer zero offsets (raw units, ~16500 = 1 g), from the same recording as the compass calibration.
+// This sensor reads 0.18 g too low on Z, so the buoy seemed to lean 11 deg when upright. With the steep
+// magnetic field here every degree of false lean gives ~2 deg of heading error (was +/-14 deg around the circle).
+#define ACC_OFFSET_X -230.0
+#define ACC_OFFSET_Y -30.0
+#define ACC_OFFSET_Z -3010.0
 bool newHeadingAvailable = false;     // set by readCompass(), consumed by the PID so it runs once per compass sample
 
 
@@ -131,11 +140,10 @@ bool holdingPosition = true;       // true while stopped inside the dead zone (b
 
 // Steering direction. Positive steering means "turn right (clockwise)".
 // headingError = targetBearing - heading is positive when the target is clockwise (to the right) of the bow,
-// so in theory this should be +1. The code before the PID rework turned LEFT for a positive error, which
-// corresponds to -1; that behaviour is kept because rotation was tested with it.
+// so this is +1. (It was -1 while the heading formula was mirrored, which partly hid that bug.)
 // To check: watch HeadingError on MQTT. While it is positive the buoy must turn clockwise.
-// If the buoy instead settles pointing away from the target (error near +/-180), flip this sign.
-#define STEERING_SIGN -1
+// If it turns the other way, a motor is swapped or reversed: fix LEFT/RIGHT_MOTOR_DIRECTION or the pins.
+#define STEERING_SIGN 1
 
 double headingError = 0.0;
 double headingErrorIntegral = 0.0;
@@ -236,8 +244,10 @@ void setup()
   lead to an assumed magnetometer bias of 0. Use the Calibrate example
   program to determine appropriate values for your particular unit.
   */
-  compass.m_min = (LSM303::vector<int16_t>){ -452, -502, -481};
-  compass.m_max = (LSM303::vector<int16_t>) { +621, +616, +400};
+  // Ellipsoid fit (centre -/+ radius per axis) to 3463 raw samples in all orientations, recorded with
+  // CompassCalbration on 2026-12-25 with the buoy fully assembled
+  compass.m_min = (LSM303::vector<int16_t>){ -467, -476, -517};
+  compass.m_max = (LSM303::vector<int16_t>) { +635, +664, +399};
 
   // Initialize RGB LED pins
   pinMode(LED_RED_PIN, OUTPUT);
@@ -410,7 +420,48 @@ double targetSumLat = 0.0;
 double targetSumLon = 0.0;
 int targetSampleCount = 0;
 
+// True once the GPS has settled after power-up: EGNOS-corrected fix and good HDOP without interruption for
+// GPS_SETTLED_SECONDS, or after waiting GPS_SETTLE_TIMEOUT_S whatever the quality (poor sky view).
+// Called once per fix at the end of the startup discard period.
+bool gpsSettled() {
+  static unsigned long goodSince = 0;    // 0 = quality currently not good enough
+  static unsigned long waitStart = 0;
+  static unsigned long lastLog = 0;
+  unsigned long now = millis();
+  if (waitStart == 0) waitStart = now;
+
+  bool good = gpsFixQuality.isValid() && atoi(gpsFixQuality.value()) == 2 && hdop > 0 && hdop <= GPS_SETTLED_HDOP * 100;
+  if (!good) {
+    goodSince = 0;
+  } else if (goodSince == 0) {
+    goodSince = now;
+  }
+
+  String quality = "HDOP " + String(hdop / 100.0, 2) + ", fix quality " +
+                   (gpsFixQuality.isValid() ? gpsFixQuality.value() : "?");
+  if (goodSince != 0 && now - goodSince >= GPS_SETTLED_SECONDS * 1000UL) {
+    publishTopic("Log", "GPS settled (" + quality + "), averaging the target");
+    return true;
+  }
+  if (now - waitStart >= GPS_SETTLE_TIMEOUT_S * 1000UL) {
+    publishTopic("Log", "GPS not settled after " + String(GPS_SETTLE_TIMEOUT_S) + " s (" + quality +
+                        "), averaging the target anyway");
+    return true;
+  }
+  if (lastLog == 0 || now - lastLog >= 15000) {
+    publishTopic("Log", "Waiting for the GPS to settle (" + quality + ")");
+    lastLog = now;
+  }
+  return false;
+}
+
 void aquireTargetPosition(double newLat, double newLon) {
+  // At power-up, don't start averaging the target while the position is still drifting into place.
+  // "settarget here" starts beyond this point, so it isn't held up.
+  if (pointCounter == initialDiscardPointCount && !gpsSettled()) {
+    return;
+  }
+
   if (pointCounter > initialDiscardPointCount && pointCounter <= targetPointCount) {
     targetSumLat += newLat;
     targetSumLon += newLon;
@@ -549,10 +600,6 @@ void readCompass() {
 
   compass.read();
 
-  // Tilt compensation
-  double roll = atan2(compass.a.y, compass.a.z);
-  double pitch = atan2(-compass.a.x, sqrt(pow(compass.a.y, 2) + pow(compass.a.z, 2)));
-
   double mag_x = compass.m.x;
   double mag_y = compass.m.y;
   double mag_z = compass.m.z;
@@ -572,11 +619,18 @@ void readCompass() {
   if (avg_delta_y != 0) mag_y *= avg_delta / avg_delta_y;
   if (avg_delta_z != 0) mag_z *= avg_delta / avg_delta_z;
 
-  // Tilt-compensated magnetometer values
-  double x_h = mag_x * cos(pitch) + mag_y * sin(pitch) * sin(roll) - mag_z * sin(pitch) * cos(roll);
-  double y_h = mag_y * cos(roll) + mag_z * sin(roll);
-  
-  double headingRad = atan2(y_h, x_h);
+  // Tilt-compensated heading of the sensor's X axis, same vector method as LSM303::heading():
+  // up = accelerometer, East = mag x up, North = up x East. Works for any mounting as long as X is
+  // roughly horizontal; on the buoy the sensor board stands on edge (Y axis up). The previous
+  // roll/pitch formula had sign errors that mirrored the heading in this position.
+  double acc_x = compass.a.x - ACC_OFFSET_X;
+  double acc_y = compass.a.y - ACC_OFFSET_Y;
+  double acc_z = compass.a.z - ACC_OFFSET_Z;
+  double acc_norm = sqrt(acc_x * acc_x + acc_y * acc_y + acc_z * acc_z);
+  double east_x = mag_y * acc_z - mag_z * acc_y;
+  double north_x = mag_x * (acc_y * acc_y + acc_z * acc_z) - acc_x * (mag_y * acc_y + mag_z * acc_z);
+
+  double headingRad = atan2(east_x * acc_norm, north_x);
 
   // Convert to degrees, apply declination (magnetic -> true north) and the mounting offset
   heading = toDegrees(headingRad);
@@ -603,6 +657,12 @@ void readCompass() {
 
   smoothedHeading = fmod((toDegrees(atan2(smoothedY, smoothedX)) + 360.0), 360.0);
   newHeadingAvailable = true;
+
+  // Raw sensor values, same format as CompassCalbration, to check the calibration without swapping firmware
+  char raw[60];
+  snprintf(raw, sizeof(raw), "%d,%d,%d,%d,%d,%d",
+    compass.m.x, compass.m.y, compass.m.z, compass.a.x, compass.a.y, compass.a.z);
+  publishTopic("CompassRaw", raw);
 
   publishTopic("RawHeading", heading);
   publishTopic("SmoothedHeading", smoothedHeading);
@@ -1143,12 +1203,13 @@ void publishTelemetry() {
     "{\"up\":%lu,\"gpsTime\":\"%s\",\"fixAge\":%ld,"
     "\"lat\":%.8f,\"lon\":%.8f,\"sLat\":%.8f,\"sLon\":%.8f,\"tLat\":%.8f,\"tLon\":%.8f,"
     "\"dist\":%.2f,\"brg\":%.1f,\"sats\":%d,\"hdop\":%.2f,\"fixQ\":%d,"
-    "\"hdg\":%.1f,\"rawHdg\":%.1f,\"hdgErr\":%.1f,\"pid\":%.1f,\"left\":%d,\"right\":%d,"
+    "\"hdg\":%.1f,\"rawHdg\":%.1f,\"hdgErr\":%.1f,\"pid\":%.1f,\"left\":%d,\"right\":%d,\"lUs\":%d,\"rUs\":%d,"
     "\"state\":\"%s\",\"mode\":\"%s\",\"holding\":%s,\"stop\":%s,\"dry\":%s,\"batt\":%.2f}",
     millis() / 1000, gpsTime, fixAge,
     lat, lon, smoothedLat, smoothedLon, targetLat, targetLon,
     targetDistance, targetBearing, satelliteCount, hdop / 100.0, fixQ,
     smoothedHeading, heading, headingError, lastPidOutput, left, right,
+    leftMotor.readMicroseconds(), rightMotor.readMicroseconds(),  // pulse really sent (neutral in dry run)
     lastNavigationState.c_str(), lastNavigationMode.c_str(),
     holdingPosition ? "true" : "false", stopFlag ? "true" : "false", dryRun ? "true" : "false",
     batteryVoltage);
@@ -1168,10 +1229,16 @@ void publishPidOutputIfDue(double value) {
 void setupMotors() {
   Serial.println("Starting motor initialization...");
 
-  // Attach motors
+  // Attach motors. ESP32Servo defaults to a 10 bit timer: 19.5 us steps, rounded down, so neutral (1500 us)
+  // really was 1484 us and the left motor crept on and off. 16 bits gives 0.3 us steps. The width is set
+  // after attach() and neutral is written right away, because changing the width restarts the signal.
   leftMotor.attach(LEFT_MOTOR_PIN);
+  leftMotor.setTimerWidth(16);
+  leftMotor.writeMicroseconds(LEFT_MOTOR_NEUTRAL);
   delay(100);
   rightMotor.attach(RIGHT_MOTOR_PIN);
+  rightMotor.setTimerWidth(16);
+  rightMotor.writeMicroseconds(RIGHT_MOTOR_NEUTRAL);
   delay(100);
   
   Serial.println("Motors attached, setting to neutral...");

@@ -39,6 +39,12 @@ void setup() {
   Wire.begin(); 
   compass.init();
   compass.enableDefault();
+  // Same magnetometer rate as buoy.ino; the default (7.5 / 6.25 Hz) is slower than this loop
+  if (compass.getDeviceType() == LSM303::device_DLHC) {
+    compass.writeMagReg(LSM303::CRA_REG_M, 0x14);  // 30 Hz
+  } else if (compass.getDeviceType() == LSM303::device_D) {
+    compass.writeReg(LSM303::CTRL5, 0x6C);         // 25 Hz
+  }
 }
 
 void loop() {
@@ -65,6 +71,13 @@ void loop() {
     running_max.x, running_max.y, running_max.z);
   Serial.println(report);
   publishTopic("CompassCalibration", report);
+
+  // Raw samples (magnetometer x,y,z then accelerometer x,y,z) for fitting the calibration on the PC
+  // and checking which orientations were covered
+  char raw[60];
+  snprintf(raw, sizeof(raw), "%d,%d,%d,%d,%d,%d",
+    compass.m.x, compass.m.y, compass.m.z, compass.a.x, compass.a.y, compass.a.z);
+  publishTopic("CompassRaw", raw);
 
   ArduinoOTA.handle();
   delay(100);
