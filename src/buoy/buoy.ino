@@ -133,9 +133,28 @@ bool holdingPosition = true;       // true while stopped inside the dead zone (b
 #define ROTATE_ENTER_ERROR 45.0    // Degrees - start rotating in place when the heading error exceeds this
 #define ROTATE_EXIT_ERROR 15.0     // Degrees - stop rotating in place and drive forward below this (hysteresis)
 #define GPS_FIX_TIMEOUT_MS 3000    // stop the motors when the last GPS fix is older than this
-#define MAX_MOTOR_SPEED 50         // Maximum motor speed (0-100)
+#define MAX_MOTOR_SPEED 100        // Maximum motor speed (0-100), used when far away or when wind/current demand it
+#define CRUISE_MOTOR_SPEED 50      // Forward speed at HOLDING_RADIUS; falls to MIN at DEAD_ZONE_RADIUS
+#define FULL_POWER_RADIUS 15.0     // Meters - forward speed rises from CRUISE to MAX between HOLDING_RADIUS and here
 #define MIN_MOTOR_SPEED 20         // Minimum motor speed to overcome friction
-#define ROTATION_SPEED 30          // Speed for pure rotation
+#define ROTATION_SPEED 30          // Normal speed for pure rotation
+
+// Extra power while there is no progress (strong wind or current), in percent points on top of the normal speed
+#define DRIVE_CHECK_MS 4000        // every so often, check whether the distance to the target has shrunk...
+#define DRIVE_MIN_PROGRESS_M 0.3   // ...by at least this much; if not, add power
+#define DRIVE_GOOD_PROGRESS_M 1.0  // ...by more than this: ease off
+#define TURN_CHECK_MS 2000         // same for turning in place, using the heading error
+#define TURN_MIN_PROGRESS_DEG 10.0
+#define TURN_GOOD_PROGRESS_DEG 40.0
+#define BOOST_STEP_UP 15
+#define BOOST_STEP_DOWN 10
+int turnDirection = 0;               // +1 right, -1 left, 0 = not turning in place
+int driveBoost = 0;
+int turnBoost = 0;
+unsigned long driveCheckMillis = 0;  // 0 = start a new measurement
+unsigned long turnCheckMillis = 0;
+double driveCheckDistance = 0.0;
+double turnCheckError = 0.0;
 #define ENABLE_FORWARD_DRIVE true  // false = stop the motors once aligned (for testing rotation only)
 
 // Steering direction. Positive steering means "turn right (clockwise)".
@@ -296,6 +315,9 @@ void loop()
 
   // navigate to target
   navigateToTarget();
+
+  // bring the motors step by step to the commanded speed
+  updateMotorRamp();
 
   // one JSON message with all values from the same moment
   publishTelemetry();
@@ -875,15 +897,15 @@ void configureGps() {
   const uint8_t cfgSbas[8] = {0x01, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00};
   if (!sendUbxWithAck(0x06, 0x16, cfgSbas, sizeof(cfgSbas))) failed += " SBAS";  // UBX-CFG-SBAS
 
-  // 5. Dynamic model "sea": the receiver assumes it stays at sea level with no vertical movement,
-  //    which steadies the horizontal position. Only the dynModel field is applied (mask bit 0).
+  // 5. Dynamic model "pedestrian": low speed and acceleration, any altitude. ("Sea" assumes the receiver is
+  //    at sea level, which is wrong on a mountain lake.) Only the dynModel field is applied (mask bit 0).
   uint8_t cfgNav5[36] = {0};
   cfgNav5[0] = 0x01;  // mask: apply dynModel only
-  cfgNav5[2] = 5;     // dynModel 5 = sea
-  if (!sendUbxWithAck(0x06, 0x24, cfgNav5, sizeof(cfgNav5))) failed += " sea-model";  // UBX-CFG-NAV5
+  cfgNav5[2] = 3;     // dynModel 3 = pedestrian
+  if (!sendUbxWithAck(0x06, 0x24, cfgNav5, sizeof(cfgNav5))) failed += " pedestrian-model";  // UBX-CFG-NAV5
 
   gpsConfigStatus = versionInfo + "; 38400 baud, " + gpsRateHz + " Hz, " +
-                    (failed.length() == 0 ? String("EGNOS on, sea model, GGA+RMC only") : "not acknowledged:" + failed);
+                    (failed.length() == 0 ? String("EGNOS on, pedestrian model, GGA+RMC only") : "not acknowledged:" + failed);
   Serial.println("GPS: " + gpsConfigStatus);
 }
 
@@ -1119,9 +1141,26 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
   // Check if it's the testmotors command
   if (topicStr == baseTopicPath + "testmotors") {
+    // Payload = speed in percent (10-100), anything else = 30. Runs even in dry run, because it is an explicit
+    // command; dry run is restored afterwards, so navigation doesn't start the motors after the test.
+    // "left|right|both <speed -100..100> <seconds 1..10>" runs just that and reports the pulses sent.
+    char side[8] = "";
+    int singleSpeed = 0, seconds = 0;
+    if (sscanf(message.c_str(), "%7s %d %d", side, &singleSpeed, &seconds) == 3) {
+      runMotorsFor(String(side), constrain(singleSpeed, -100, 100), constrain(seconds, 1, 10));
+      return;
+    }
+
+    int testSpeed = message.toInt();
+    if (testSpeed < 10 || testSpeed > 100) {
+      testSpeed = 30;
+    }
+    bool wasDryRun = dryRun;
+    dryRun = false;
     Serial.println("Executing motor test...");
-    publishTopic("Log", "Starting motor test from MQTT command");
-    testMotors();
+    publishTopic("Log", "Starting motor test at " + String(testSpeed) + "%");
+    testMotors(testSpeed);
+    dryRun = wasDryRun;
     publishTopic("Log", "Motor test complete");
   }
 }
@@ -1202,14 +1241,15 @@ void publishTelemetry() {
   snprintf(json, sizeof(json),
     "{\"up\":%lu,\"gpsTime\":\"%s\",\"fixAge\":%ld,"
     "\"lat\":%.8f,\"lon\":%.8f,\"sLat\":%.8f,\"sLon\":%.8f,\"tLat\":%.8f,\"tLon\":%.8f,"
-    "\"dist\":%.2f,\"brg\":%.1f,\"sats\":%d,\"hdop\":%.2f,\"fixQ\":%d,"
-    "\"hdg\":%.1f,\"rawHdg\":%.1f,\"hdgErr\":%.1f,\"pid\":%.1f,\"left\":%d,\"right\":%d,\"lUs\":%d,\"rUs\":%d,"
+    "\"dist\":%.2f,\"brg\":%.1f,\"sats\":%d,\"hdop\":%.2f,\"fixQ\":%d,\"alt\":%.1f,"
+    "\"hdg\":%.1f,\"rawHdg\":%.1f,\"hdgErr\":%.1f,\"pid\":%.1f,\"left\":%d,\"right\":%d,\"lUs\":%d,\"rUs\":%d,\"boost\":%d,\"turnBoost\":%d,"
     "\"state\":\"%s\",\"mode\":\"%s\",\"holding\":%s,\"stop\":%s,\"dry\":%s,\"batt\":%.2f}",
     millis() / 1000, gpsTime, fixAge,
     lat, lon, smoothedLat, smoothedLon, targetLat, targetLon,
-    targetDistance, targetBearing, satelliteCount, hdop / 100.0, fixQ,
+    targetDistance, targetBearing, satelliteCount, hdop / 100.0, fixQ, gps.altitude.meters(),
     smoothedHeading, heading, headingError, lastPidOutput, left, right,
     leftMotor.readMicroseconds(), rightMotor.readMicroseconds(),  // pulse really sent (neutral in dry run)
+    driveBoost, turnBoost,
     lastNavigationState.c_str(), lastNavigationMode.c_str(),
     holdingPosition ? "true" : "false", stopFlag ? "true" : "false", dryRun ? "true" : "false",
     batteryVoltage);
@@ -1275,6 +1315,54 @@ void setupMotors() {
   publishTopic("Log", "Motors initialized successfully");
 }
 
+// Motor ramp: the left motor didn't start when told to jump from standstill to 80 %, so speeds are raised
+// gradually. Slowing down and stopping are immediate; a reversal stops first, then ramps up the other way.
+#define MOTOR_RAMP_PERCENT_PER_S 100.0
+int leftTargetSpeed = 0;           // commanded speeds, -100..100
+int rightTargetSpeed = 0;
+double leftRampSpeed = 0.0;        // speeds currently sent to the ESCs
+double rightRampSpeed = 0.0;
+
+double rampStep(double current, int target, double maxStep) {
+  if (target == 0) return 0.0;
+  if (current * target < 0) return 0.0;                 // reversal: stop first
+  if (fabs((double)target) <= fabs(current)) return target;  // slower: at once
+  return target > 0 ? fmin(current + maxStep, target) : fmax(current - maxStep, target);
+}
+
+int motorPulse(double speed, int neutral) {
+  return speed >= 0 ? neutral + (int)lround(speed / 100.0 * (2000 - neutral))
+                    : neutral + (int)lround(speed / 100.0 * (neutral - 1000));
+}
+
+// Moves both motors one step toward their commanded speed; called every loop and while motor tests wait
+void updateMotorRamp() {
+  static unsigned long lastUpdate = 0;
+  unsigned long now = millis();
+  double seconds = (now - lastUpdate) / 1000.0;
+  if (seconds > 0.1) seconds = 0.1;  // after a pause in the loop, don't jump
+  lastUpdate = now;
+
+  if (dryRun) {
+    leftRampSpeed = 0.0;   // dry run: motors stay still, the commanded speeds are still published
+    rightRampSpeed = 0.0;
+  } else {
+    leftRampSpeed = rampStep(leftRampSpeed, leftTargetSpeed, MOTOR_RAMP_PERCENT_PER_S * seconds);
+    rightRampSpeed = rampStep(rightRampSpeed, rightTargetSpeed, MOTOR_RAMP_PERCENT_PER_S * seconds);
+  }
+  leftMotor.writeMicroseconds(motorPulse(leftRampSpeed * LEFT_MOTOR_DIRECTION, LEFT_MOTOR_NEUTRAL));
+  rightMotor.writeMicroseconds(motorPulse(rightRampSpeed * RIGHT_MOTOR_DIRECTION, RIGHT_MOTOR_NEUTRAL));
+}
+
+// delay() for the motor tests that keeps the ramp running
+void delayWithRamp(unsigned long ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    updateMotorRamp();
+    delay(10);
+  }
+}
+
 /**
  * @brief Sets the speed of the left motor.
  * @param speed An integer from -100 (full reverse) to +100 (full forward), 0 is stopped.
@@ -1287,25 +1375,11 @@ void setLeftMotorSpeed(int speed) {
     speed = 0;
   }
 
-  int effectiveSpeed = speed * LEFT_MOTOR_DIRECTION;
+  leftTargetSpeed = speed;
+  if (speed == 0) {
+    updateMotorRamp();  // stop at once; speeding up is done step by step from loop()
+  }
 
-  int pulseWidth;
-  if (effectiveSpeed == 0) {
-    // Neutral/stopped
-    pulseWidth = LEFT_MOTOR_NEUTRAL;
-  } else if (effectiveSpeed > 0) {
-    // Forward: map 1-100 to neutral+1 to 2000µs
-    pulseWidth = map(effectiveSpeed, 1, 100, LEFT_MOTOR_NEUTRAL + 1, 2000);
-  } else {
-    // Reverse: map -1 to -100 to neutral-1 to 1000µs
-    pulseWidth = map(effectiveSpeed, -1, -100, LEFT_MOTOR_NEUTRAL - 1, 1000);
-  }
-  
-  if (dryRun) {
-    pulseWidth = LEFT_MOTOR_NEUTRAL;  // dry run: keep the motor still, but still publish the commanded speed
-  }
-  leftMotor.writeMicroseconds(pulseWidth);
-  
   // Publish motor speed for monitoring only if it changed
   if (speed != lastLeftMotorSpeed) {
     publishTopic("LeftMotorSpeed", speed);
@@ -1325,25 +1399,11 @@ void setRightMotorSpeed(int speed) {
     speed = 0;
   }
 
-  int effectiveSpeed = speed * RIGHT_MOTOR_DIRECTION;
+  rightTargetSpeed = speed;
+  if (speed == 0) {
+    updateMotorRamp();  // stop at once; speeding up is done step by step from loop()
+  }
 
-  int pulseWidth;
-  if (effectiveSpeed == 0) {
-    // Neutral/stopped
-    pulseWidth = RIGHT_MOTOR_NEUTRAL;
-  } else if (effectiveSpeed > 0) {
-    // Forward: map 1-100 to neutral+1 to 2000µs
-    pulseWidth = map(effectiveSpeed, 1, 100, RIGHT_MOTOR_NEUTRAL + 1, 2000);
-  } else {
-    // Reverse: map -1 to -100 to neutral-1 to 1000µs
-    pulseWidth = map(effectiveSpeed, -1, -100, RIGHT_MOTOR_NEUTRAL - 1, 1000);
-  }
-  
-  if (dryRun) {
-    pulseWidth = RIGHT_MOTOR_NEUTRAL;  // dry run: keep the motor still, but still publish the commanded speed
-  }
-  rightMotor.writeMicroseconds(pulseWidth);
-  
   // Publish motor speed for monitoring only if it changed
   if (speed != lastRightMotorSpeed) {
     publishTopic("RightMotorSpeed", speed);
@@ -1397,6 +1457,20 @@ void resetHeadingPid() {
   headingErrorIntegral = 0.0;
   lastNavigationUpdate = 0;   // next PID update re-initialises timing and derivative (no huge dt after a pause)
   rotatingInPlace = true;     // re-evaluate the mode from scratch (switches to forward at once if already aligned)
+  turnDirection = 0;
+  turnBoost = 0;
+  turnCheckMillis = 0;
+  driveCheckMillis = 0;       // driveBoost itself is kept or cleared by the caller
+}
+
+// Raises the boost while there is too little progress, lowers it when progress is good
+int adjustBoost(int boost, double progress, double minProgress, double goodProgress, int maxBoost) {
+  if (progress < minProgress) {
+    boost += BOOST_STEP_UP;
+  } else if (progress > goodProgress) {
+    boost -= BOOST_STEP_DOWN;
+  }
+  return constrain(boost, 0, maxBoost);
 }
 
 // Navigation PID Controller
@@ -1404,6 +1478,7 @@ void navigateToTarget() {
   if (stopFlag) {
     stopMotors();
     resetHeadingPid();
+    driveBoost = 0;
     publishNavigationState("Stopped");
     return;
   }
@@ -1412,6 +1487,7 @@ void navigateToTarget() {
   if (targetLat == 0.0 || pointCounter <= targetPointCount) {
     stopMotors();
     resetHeadingPid();
+    driveBoost = 0;
     publishNavigationState("Acquiring Target");
     return;
   }
@@ -1431,6 +1507,7 @@ void navigateToTarget() {
     holdingPosition = false;
   } else if (!holdingPosition && targetDistance <= DEAD_ZONE_RADIUS) {
     holdingPosition = true;
+    driveBoost /= 2;  // remember part of it: in steady wind the buoy will need it again right away
   }
 
   if (holdingPosition) {
@@ -1524,9 +1601,27 @@ void performPIDNavigation() {
 
 // Rotate in place - motors turn in opposite directions. steering > 0 turns right (clockwise).
 void rotateInPlace(double steering) {
-  int rotationSpeed = constrain(fabs(steering), MIN_MOTOR_SPEED, ROTATION_SPEED);
+  // More power if the bow doesn't come around (wind, current)
+  unsigned long now = millis();
+  driveCheckMillis = 0;  // turning isn't expected to bring the buoy closer
+  if (turnCheckMillis == 0) {
+    turnCheckMillis = now;
+    turnCheckError = fabs(headingError);
+  } else if (now - turnCheckMillis >= TURN_CHECK_MS) {
+    turnBoost = adjustBoost(turnBoost, turnCheckError - fabs(headingError), TURN_MIN_PROGRESS_DEG,
+                            TURN_GOOD_PROGRESS_DEG, MAX_MOTOR_SPEED - ROTATION_SPEED);
+    turnCheckMillis = now;
+    turnCheckError = fabs(headingError);
+  }
 
-  if (steering > 0) {
+  int rotationSpeed = constrain(fabs(steering), MIN_MOTOR_SPEED, ROTATION_SPEED) + turnBoost;
+
+  // With the target almost behind, noise flips the error between +180 and -180: keep turning the same way
+  if (turnDirection == 0 || fabs(headingError) < 150.0) {
+    turnDirection = steering > 0 ? 1 : -1;
+  }
+
+  if (turnDirection > 0) {
     // Turn right: left motor forward, right motor backward
     setLeftMotorSpeed(rotationSpeed);
     setRightMotorSpeed(-rotationSpeed);
@@ -1539,17 +1634,35 @@ void rotateInPlace(double steering) {
 
 // Drive forward with differential steering. steering > 0 turns right (left motor faster).
 void moveForwardWithSteering(double steering) {
-  // Calculate base speed based on distance (slow down as we approach target)
-  int baseSpeed = MAX_MOTOR_SPEED;
+  // Base speed by distance: MIN at the dead zone, CRUISE at HOLDING_RADIUS, MAX from FULL_POWER_RADIUS
+  int baseSpeed;
   if (targetDistance < HOLDING_RADIUS) {
-    // Slow down when close to target
     baseSpeed = map(targetDistance * 100, DEAD_ZONE_RADIUS * 100, HOLDING_RADIUS * 100,
-                    MIN_MOTOR_SPEED, MAX_MOTOR_SPEED);
-    baseSpeed = constrain(baseSpeed, MIN_MOTOR_SPEED, MAX_MOTOR_SPEED);
+                    MIN_MOTOR_SPEED, CRUISE_MOTOR_SPEED);
+  } else {
+    baseSpeed = map(targetDistance * 100, HOLDING_RADIUS * 100, FULL_POWER_RADIUS * 100,
+                    CRUISE_MOTOR_SPEED, MAX_MOTOR_SPEED);
   }
 
-  // Apply steering correction from PID
-  int steeringCorrection = constrain(steering, -baseSpeed/2, baseSpeed/2);
+  // More power if the buoy isn't getting closer (wind, current)
+  unsigned long now = millis();
+  turnDirection = 0;
+  turnBoost = 0;
+  turnCheckMillis = 0;
+  if (driveCheckMillis == 0) {
+    driveCheckMillis = now;
+    driveCheckDistance = targetDistance;
+  } else if (now - driveCheckMillis >= DRIVE_CHECK_MS) {
+    driveBoost = adjustBoost(driveBoost, driveCheckDistance - targetDistance, DRIVE_MIN_PROGRESS_M,
+                             DRIVE_GOOD_PROGRESS_M, MAX_MOTOR_SPEED - MIN_MOTOR_SPEED);
+    driveCheckMillis = now;
+    driveCheckDistance = targetDistance;
+  }
+  baseSpeed = constrain(baseSpeed + driveBoost, MIN_MOTOR_SPEED, MAX_MOTOR_SPEED);
+
+  // Apply steering correction from PID, up to stopping the inner motor. (Limited to half the base speed, the
+  // buoy couldn't keep its bow on the target in a simulated strong wind that kept turning it away.)
+  int steeringCorrection = constrain(steering, -baseSpeed, baseSpeed);
 
   int leftSpeed = constrain(baseSpeed + steeringCorrection, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
   int rightSpeed = constrain(baseSpeed - steeringCorrection, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
@@ -1573,32 +1686,43 @@ double normalizeAngle(double angle) {
   return angle;
 }
 
-void testMotors() {
-  setLeftMotorSpeed(30);
-  delay(3000);
-  setLeftMotorSpeed(0);
-  delay(3000); 
-  setLeftMotorSpeed(-30);
-  delay(3000);
-  setLeftMotorSpeed(0);
-  delay(3000);
-  setRightMotorSpeed(30);
-  delay(3000);
-  setRightMotorSpeed(0);
-  delay(3000);
-  setRightMotorSpeed(-30);
-  delay(3000);
-  setRightMotorSpeed(0);
-  delay(3000);
-  setLeftMotorSpeed(30);
-  setRightMotorSpeed(30);
-  delay(3000);
-  setLeftMotorSpeed(0);
-  setRightMotorSpeed(0);
-  delay(3000);
-  setLeftMotorSpeed(-30);
-  setRightMotorSpeed(-30);
-  delay(3000);  
-  setLeftMotorSpeed(0);
-  setRightMotorSpeed(0);
+// Runs one motor (or both) at a fixed speed, then stops. Works in dry run, like the full motor test.
+void runMotorsFor(const String& side, int speed, int seconds) {
+  bool left = side == "left" || side == "both";
+  bool right = side == "right" || side == "both";
+  if (!left && !right) {
+    publishTopic("Log", "testmotors ignored: expected left, right or both, got \"" + side + "\"");
+    return;
+  }
+  bool wasDryRun = dryRun;
+  dryRun = false;
+  setLeftMotorSpeed(left ? speed : 0);
+  setRightMotorSpeed(right ? speed : 0);
+  publishTopic("Log", "Motor test: " + side + " " + String(speed) + "% for " + String(seconds) + " s");
+  delayWithRamp(seconds * 1000);
+  String pulses = "left " + String(leftMotor.readMicroseconds()) + " us, right " +
+                  String(rightMotor.readMicroseconds()) + " us";
+  stopMotors();
+  dryRun = wasDryRun;
+  publishTopic("Log", "Motor test: " + side + " stopped, pulses at the end: " + pulses);
+}
+
+// Left forward/back, right forward/back, both forward/back: 3 s each with 3 s pauses. Blocks for ~33 s.
+void testMotors(int speed) {
+  const struct { const char* name; int left; int right; } steps[] = {
+    {"left forward", 1, 0}, {"left back", -1, 0},
+    {"right forward", 0, 1}, {"right back", 0, -1},
+    {"both forward", 1, 1}, {"both back", -1, -1},
+  };
+  const int stepCount = sizeof(steps) / sizeof(steps[0]);
+  for (int i = 0; i < stepCount; i++) {
+    publishTopic("Log", String("Motor test: ") + steps[i].name);
+    setLeftMotorSpeed(steps[i].left * speed);
+    setRightMotorSpeed(steps[i].right * speed);
+    delayWithRamp(3000);
+    stopMotors();
+    if (i < stepCount - 1) {
+      delay(3000);
+    }
+  }
 }
